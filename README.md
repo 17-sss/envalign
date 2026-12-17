@@ -1,42 +1,90 @@
 # Envkeep
 
-Envkeep은 `.env.example` 같은 템플릿 파일이 업데이트되었을 때, `.gitignore`에 포함된 로컬 `.env`(또는 `.env.local`)의 기존 값·주석·레이아웃을 보존하면서 안전하게 동기화하고 검증하기 위한 Go CLI 도구입니다.
+Envkeep은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었을 때, `.gitignore`에 포함된 로컬 `.env`(또는 `.env.local`)의 기존 값·따옴표·멀티라인·주석을 보존하면서 안전하게 동기화하고 검증하는 Go CLI입니다.
 
-## 현재 저장소 상태
+* **안전 우선 기본값**: 로컬에 이미 있는 키의 값(의도적으로 비워둔 `KEY=` 포함)은 덮어쓰지 않고, 템플릿에서 사라진 키도 기본은 지우지 않고 파일 하단 `# --- Extra / Deprecated (not in template) ---` 섹션에 보존합니다.
+* **무손실 파싱**: 값 내부 `=`, 쌍따옴표/홑따옴표/백틱 멀티라인 값(PEM 키 등), 인라인 주석, 템플릿에 주석 처리된 옵션 키(`# REDIS_URL=...`)의 활성 값 인플레이스 유지, CRLF/BOM을 보존합니다.
+* **시크릿 출력 금지**: 요약·`--dry-run`·`check` 출력에는 키 이름과 상태만 표시하고 기존 로컬 값은 출력하지 않습니다.
 
-이 저장소는 초기 설정 단계이며, 현재 저장소 운영 기반과 PR 기반 릴리스 자동화가 먼저 구성되어 있습니다.
+## 첫 동기화 실행하기
 
-* **준비됨**: [작업 지침](AGENTS.md), [라이선스](LICENSE), 단일 버전 파일([VERSION](VERSION)), PR 기반 버저닝·라벨 동기화 스크립트(`scripts/`), GitHub Actions 워크플로(`.github/workflows/`), 릴리스 자동화 테스트(`tests/release.test.mjs`)
-* **아직 없음**: Go 모듈(`go.mod`), `envkeep` CLI 바이너리(파서·동기화·`--check`), 배포 패키지
-
-## 지금 검증하기
-
-Node.js 22 이상과 Git이 있으면 외부 패키지 설치 없이 저장소 루트에서 릴리스 자동화 테스트를 바로 실행할 수 있습니다.
+Go 1.23 이상이 필요합니다. 저장소 루트에서 바이너리를 빌드한 뒤 임시 디렉터리에서 바로 동작을 확인할 수 있습니다.
 
 ```sh
+go build -o ./bin/envkeep ./cmd/envkeep
+
+tmp=$(mktemp -d)
+cat <<'EOF' > "$tmp/.env.example"
+# --- Server ---
+PORT=3000 # local dev port
+NEW_FLAG=false
+# REDIS_URL=redis://localhost:6379
+EOF
+
+cat <<'EOF' > "$tmp/.env"
+PORT=8080
+REDIS_URL=redis://127.0.0.1:6379
+OLD_SECRET=keep-me
+EOF
+
+./bin/envkeep --dir "$tmp" --dry-run
+./bin/envkeep --dir "$tmp" --backup
+```
+
+`--dry-run`은 파일을 수정하지 않고 추가될 키(`NEW_FLAG`)와 하단 섹션에 유지될 키(`OLD_SECRET`)를 미리 보여줍니다. 이어서 `--backup`으로 실행하면 원본을 `$tmp/.env.bak`에 백업하고 `$tmp/.env`를 원자적으로 갱신합니다.
+
+* `PORT`는 기존 값 `8080`을 유지하면서 템플릿의 인라인 주석(`# local dev port`)을 이어받습니다.
+* `NEW_FLAG=false`가 템플릿 위치에 추가됩니다.
+* 주석 처리된 옵션 키 `# REDIS_URL=...` 자리에 활성 값 `REDIS_URL=redis://127.0.0.1:6379`가 그대로 유지됩니다.
+* 템플릿에 없는 `OLD_SECRET=keep-me`는 하단 Extra 섹션으로 보존됩니다.
+
+확인이 끝나면 임시 디렉터리를 정리합니다(`rm -rf "$tmp"`).
+
+## 파일 자동 탐지와 주요 옵션
+
+템플릿과 타겟 경로를 생략하면 지정한 디렉터리(`--dir`, 기본 `.`)에서 아래 후보를 찾습니다.
+
+* **템플릿 후보**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
+* **타겟 후보**: `.env`, `.env.local` (둘 다 없으면 `.env`를 대상으로 삼음)
+
+후보가 2개 이상 발견되면 임의로 덮어쓰지 않고 오류를 반환합니다. 이 경우 위치 인자(`<template> <target>`)나 `-t`/`-o` 플래그로 명시합니다.
+
+```sh
+./bin/envkeep .env.template .env.local
+./bin/envkeep sync --template .env.sample --target .env.local --backup
+```
+
+| 플래그 | 설명 |
+| --- | --- |
+| `-t, --template <path>` | 기준 템플릿 파일 경로 |
+| `-o, --target <path>` | 동기화 대상 로컬 환경 파일 경로 |
+| `-d, --dir <path>` | 상대 경로·자동 탐지 기준 디렉터리 (기본 `.`) |
+| `-n, --dry-run` | 파일을 수정하지 않고 변경 요약만 출력 |
+| `-c, --check` | 파일을 수정하지 않고 누락 키·타겟 부재 여부를 검사 (`envkeep check`와 동일) |
+| `--strict` | `check` 모드에서 템플릿에 없는 extra 키도 실패(종료 코드 `1`)로 처리 |
+| `--prune` | 템플릿에 없는 키를 하단 섹션에 남기지 않고 제거 |
+| `-b, --backup` | 기존 타겟을 덮어쓰기 전에 `<target>.bak` 생성 |
+| `-i, --interactive` | 새로 추가되는 키의 값을 표준 입력으로 프롬프트 |
+| `-v, --version` | 내장된 `VERSION` 기준 버전 출력 (`envkeep version`과 동일) |
+
+## `lefthook` / `husky` 연동 (`check`)
+
+`check` 모드는 누락 키나 타겟 파일 부재가 감지되면 종료 코드 `1`, 정상일 때 `0`, 인자·파싱·파일 오류일 때 `2`를 반환합니다. Git hook 도구가 이미 있다면 한 줄로 연결할 수 있습니다.
+
+```yaml
+# lefthook.yml
+post-merge:
+  commands:
+    envkeep:
+      run: envkeep check
+```
+
+## 로컬 검증
+
+```sh
+go vet ./...
+go test -race ./...
 node --test tests/release.test.mjs
 ```
 
-성공하면 SemVer 검증, 라벨 규칙, 임시 Git 저장소 기반 릴리스 시뮬레이션, 워크플로 계약 테스트가 모두 통과하고 종료 코드 `0`으로 끝납니다. 이 명령은 현재 작업 트리나 원격 저장소를 변경하지 않습니다.
-
-GitHub 원격 저장소를 연결하고 `gh`에 로그인한 상태라면 아래 명령으로 관리 대상 릴리스 라벨 변경 예정 내역을 미리 볼 수 있습니다. 실제 적용은 `--apply`를 붙입니다.
-
-```sh
-node scripts/release-labels.mjs
-```
-
-## 계획된 CLI 범위
-
-Go 구현 단계에서 아래 동작을 순서대로 구축할 예정입니다.
-
-| 영역 | 계획 |
-| --- | --- |
-| 유연한 파일 지정 | `.env.example`·`.env.sample`·`.env.template` 등 템플릿과 `.env`·`.env.local` 등 타겟 파일명 명시 및 안전한 자동 탐지 |
-| 무손실 파싱 | 멀티라인 따옴표 값, 값 내부 `=`, 인라인 주석, 주석 처리된 옵션 키, 빈 값(`KEY=`)과 키 미존재 구분 |
-| 안전 우선 동기화 | 템플릿의 순서·주석 유지, 기존 로컬 값 보존, 템플릿에서 제거된 키는 기본 보존 후 명시적 제거 옵션 및 `--dry-run` 제공 |
-| 훅·CI 연동 | 누락·불일치 시 0이 아닌 종료 코드를 반환하는 `--check` 모드로 `lefthook`, `husky`, CI에 연결 |
-
-## 관련 문서
-
-* [릴리스 관리](docs/release-management.md) — PR 라벨 규칙, `VERSION` 갱신, `vX.Y.Z` 태그·Release 자동화, `ci:skip` 정책
-* [작업 지침](AGENTS.md) — 설계 경계, Git 브랜치·커밋 규칙, 검증 기준
+[릴리스 관리](docs/release-management.md) | [작업 지침](AGENTS.md) | [라이선스](LICENSE)
