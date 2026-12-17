@@ -154,7 +154,7 @@ export async function publishRelease({client, version, sha, number, releases}) {
       tag_name: tag,
       target_commitish: sha,
       name: tag,
-      body: `PR #${number}의 Envkeep 릴리스입니다. 버전: ${tag}.`,
+      body: `PR #${number}의 Envalign 릴리스입니다. 버전: ${tag}.`,
       draft: false,
       prerelease: false,
       make_latest: newerExists ? 'false' : 'true',

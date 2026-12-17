@@ -163,7 +163,7 @@ func TestCLIFlagsAfterPositionalsAndValidationErrors(t *testing.T) {
 
 func TestCLIVersionAndHelp(t *testing.T) {
 	code, out, _ := runCLI([]string{"version"}, "")
-	if code != ExitOK || !strings.HasPrefix(out, "envkeep v") {
+	if code != ExitOK || !strings.HasPrefix(out, "envalign v") {
 		t.Fatalf("version failed: code=%d out=%q", code, out)
 	}
 	code, out, _ = runCLI([]string{"--help"}, "")

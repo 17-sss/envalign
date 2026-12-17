@@ -1,4 +1,4 @@
-# Envkeep documentation / 문서 목록
+# Envalign documentation / 문서 목록
 
 | Language | README |
 | --- | --- |
@@ -14,7 +14,7 @@ The maintenance and release references below are in Korean.
 
 | Path | Role |
 | --- | --- |
-| `cmd/envkeep` | CLI 진입점 (`envkeep` 바이너리) |
+| `cmd/envalign` | CLI 진입점 (`envalign` 바이너리) |
 | `internal/dotenv` | 무손실 `.env` 파서·시리얼라이저(멀티라인, 인라인 주석, 주석 옵션 키, CRLF/BOM) |
 | `internal/sync` | 순수 동기화·diff 엔진(안전 우선 보존, Extra 섹션, `--prune`, 인터랙티브 값 인용) |
 | `internal/resolve` | 템플릿·타겟 경로 해석 및 모호성·동일 파일 차단 |

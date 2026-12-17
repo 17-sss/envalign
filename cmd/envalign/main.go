@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/17-sss/envkeep/internal/cli"
+	"github.com/17-sss/envalign/internal/cli"
 )
 
 func main() {

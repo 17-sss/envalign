@@ -2,7 +2,10 @@ import {fileURLToPath} from 'node:url';
 import {GitHubApiClient, collectPaginated} from './github-api.mjs';
 import {RELEASE_LABELS} from './release-versioning.mjs';
 
-const marker = '[managed:envkeep-release:v1]';
+const marker = '[managed:envalign-release:v1]';
+const legacyMarkers = ['[managed:envkeep-release:v1]'];
+const isManaged = (description) =>
+  typeof description === 'string' && [marker, ...legacyMarkers].some((prefix) => description.startsWith(prefix));
 const client = new GitHubApiClient({repositoryRoot: fileURLToPath(new URL('..', import.meta.url))});
 client.verifyRepository();
 const existing = await collectPaginated((page, perPage) => client.listLabels(page, perPage));
@@ -10,7 +13,7 @@ const colors = ['d73a4a', 'a2eeef', '0075ca', 'ededed'];
 const labels = RELEASE_LABELS.map((name, index) => ({
   name,
   color: colors[index],
-  description: `${marker} ${name === 'release:none' ? 'No product release' : `Envkeep ${name.slice(8)} version bump`}`,
+  description: `${marker} ${name === 'release:none' ? 'No product release' : `Envalign ${name.slice(8)} version bump`}`,
 }));
 labels.push({
   name: 'ci:skip',
@@ -22,7 +25,7 @@ const apply = process.argv.includes('--apply');
 for (const label of labels) {
   const {name} = label;
   const current = existing.find((candidate) => candidate.name.toLowerCase() === name);
-  if (current && !current.description?.startsWith(marker)) {
+  if (current && !isManaged(current.description)) {
     throw new Error(`Unmanaged label ${name} already exists; inspect ownership before changing it`);
   }
   if (!current) {

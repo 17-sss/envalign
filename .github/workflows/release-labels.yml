@@ -15,7 +15,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: envkeep-release-labels
+  group: envalign-release-labels
   cancel-in-progress: false
 
 jobs:

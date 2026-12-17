@@ -1,4 +1,4 @@
-# Envkeep 릴리스 관리
+# Envalign 릴리스 관리
 
 ## 단일 버전 기준
 
@@ -11,7 +11,7 @@ GitHub Release 생성은 외부 배포(npm·Homebrew 등)를 포함하지 않는
 1. 최신 `main`에서 `<conventional-type>/<kebab-case-name>` 브랜치를 만든다.
 2. 제품 영향에 따라 아래 라벨 중 정확히 하나를 지정한다.
 3. 기본 `CI`와 `Check Release Versions` 결과를 확인한 뒤 PR을 검토하고 병합한다. 체크포인트 PR은 아래 `ci:skip` 정책에 따라 `CI`를 생략할 수 있다.
-4. `Publish Envkeep Release`가 `VERSION`을 올린 커밋을 `main`에 추가하고, 그 커밋에 `vX.Y.Z` 태그와 GitHub Release를 생성한다.
+4. `Publish Envalign Release`가 `VERSION`을 올린 커밋을 `main`에 추가하고, 그 커밋에 `vX.Y.Z` 태그와 GitHub Release를 생성한다.
 
 | 라벨 | 의미 | `0.2.3` 기준 |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ PR 생성 직후 라벨을 붙여 체크를 시작한다. 여러 `release:*` 라
 push 경합은 최신 `main` 기준으로 최대 3회 재시도한다.
 `main` 보호 규칙을 사용하는 경우 Actions의 버전 커밋 push를 허용해야 한다.
 
-실패하면 해당 Actions 실행을 재실행하거나 `Publish Envkeep Release`를 `main`에서 수동 실행(`workflow_dispatch`)하고
+실패하면 해당 Actions 실행을 재실행하거나 `Publish Envalign Release`를 `main`에서 수동 실행(`workflow_dispatch`)하고
 병합 PR 번호(`pr_number`)를 입력한다. 동일 PR의 기존 버전 커밋을 재사용하므로 재실행으로 버전이 다시 오르지 않는다.
 태그만 생성된 경우 빠진 Release를 생성한다. 같은 태그가 다른 SHA를 가리키면 충돌로 중단한다.
 버전 커밋은 `main` 이력의 단일 부모 커밋이며 `VERSION`만 한 단계 올렸는지 검증한다.
@@ -55,13 +55,13 @@ node scripts/release-labels.mjs --apply
 ```
 
 `scripts/release-labels.mjs`의 기본 동작은 미리보기다. `--apply` 또는 `Sync Release Labels` 워크플로가
-`[managed:envkeep-release:v1]` 마커로 `release:major`, `release:minor`, `release:patch`, `release:none`, `ci:skip` 5개 라벨을 동기화한다.
+`[managed:envalign-release:v1]` 마커로 `release:major`, `release:minor`, `release:patch`, `release:none`, `ci:skip` 5개 라벨을 동기화한다.
 관리 마커가 없는 동일 이름 라벨이 이미 있으면 덮어쓰지 않고 중단하며, 다른 라벨은 삭제하지 않는다.
 
 워크플로 권한은 최소 권한으로 분리한다.
 
 * `Check Release Versions`: `contents: read`, `pull-requests: read`
-* `Publish Envkeep Release`: `contents: write`, `pull-requests: read`
+* `Publish Envalign Release`: `contents: write`, `pull-requests: read`
 * `Sync Release Labels`: `contents: read`, `issues: write`
 
 ## CI 실행 범위와 PR 생략
@@ -72,4 +72,4 @@ node scripts/release-labels.mjs --apply
 `release:none`은 버전 발행만 생략하며, `ci:skip`은 `release:*` 라벨을 대신하지 않는다.
 `main` push에서는 `ci:skip` 여부와 관계없이 기본 `CI`를 실행한다.
 
-기본 `CI`는 `node --test tests/release.test.mjs`, `go vet ./...`, `go test -race ./...`, `go build ./cmd/envkeep`를 실행한다.
+기본 `CI`는 `node --test tests/release.test.mjs`, `go vet ./...`, `go test -race ./...`, `go build ./cmd/envalign`를 실행한다.

@@ -8,10 +8,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/17-sss/envkeep"
-	"github.com/17-sss/envkeep/internal/dotenv"
-	"github.com/17-sss/envkeep/internal/resolve"
-	envsync "github.com/17-sss/envkeep/internal/sync"
+	"github.com/17-sss/envalign"
+	"github.com/17-sss/envalign/internal/dotenv"
+	"github.com/17-sss/envalign/internal/resolve"
+	envsync "github.com/17-sss/envalign/internal/sync"
 )
 
 const (
@@ -40,7 +40,7 @@ type config struct {
 	interactive bool
 }
 
-// Run executes the envkeep CLI with the given arguments and returns a process exit code.
+// Run executes the envalign CLI with the given arguments and returns a process exit code.
 func Run(args []string, streams IO) int {
 	if streams.Stdin == nil {
 		streams.Stdin = os.Stdin
@@ -54,7 +54,7 @@ func Run(args []string, streams IO) int {
 
 	cfg, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintf(streams.Stderr, "envkeep: %v\nRun 'envkeep help' for usage.\n", err)
+		fmt.Fprintf(streams.Stderr, "envalign: %v\nRun 'envalign help' for usage.\n", err)
 		return ExitError
 	}
 
@@ -63,12 +63,12 @@ func Run(args []string, streams IO) int {
 		printUsage(streams.Stdout)
 		return ExitOK
 	case "version":
-		fmt.Fprintf(streams.Stdout, "envkeep v%s\n", envkeep.Version())
+		fmt.Fprintf(streams.Stdout, "envalign v%s\n", envalign.Version())
 		return ExitOK
 	case "check", "sync":
 		return runSyncOrCheck(cfg, streams)
 	default:
-		fmt.Fprintf(streams.Stderr, "envkeep: unknown command %q\nRun 'envkeep help' for usage.\n", cfg.command)
+		fmt.Fprintf(streams.Stderr, "envalign: unknown command %q\nRun 'envalign help' for usage.\n", cfg.command)
 		return ExitError
 	}
 }
@@ -80,18 +80,18 @@ func runSyncOrCheck(cfg config, streams IO) int {
 		Target:   cfg.target,
 	})
 	if err != nil {
-		fmt.Fprintf(streams.Stderr, "envkeep: %v\n", err)
+		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
 	}
 
 	templateBytes, err := os.ReadFile(paths.Template)
 	if err != nil {
-		fmt.Fprintf(streams.Stderr, "envkeep: read template %s: %v\n", paths.Template, err)
+		fmt.Fprintf(streams.Stderr, "envalign: read template %s: %v\n", paths.Template, err)
 		return ExitError
 	}
 	templateDoc, err := dotenv.Parse(string(templateBytes))
 	if err != nil {
-		fmt.Fprintf(streams.Stderr, "envkeep: parse template %s: %v\n", paths.Template, err)
+		fmt.Fprintf(streams.Stderr, "envalign: parse template %s: %v\n", paths.Template, err)
 		return ExitError
 	}
 
@@ -100,13 +100,13 @@ func runSyncOrCheck(cfg config, streams IO) int {
 	if paths.TargetExists {
 		targetBytes, err := os.ReadFile(paths.Target)
 		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envkeep: read target %s: %v\n", paths.Target, err)
+			fmt.Fprintf(streams.Stderr, "envalign: read target %s: %v\n", paths.Target, err)
 			return ExitError
 		}
 		targetRaw = string(targetBytes)
 		targetDoc, err = dotenv.Parse(targetRaw)
 		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envkeep: parse target %s: %v\n", paths.Target, err)
+			fmt.Fprintf(streams.Stderr, "envalign: parse target %s: %v\n", paths.Target, err)
 			return ExitError
 		}
 	}
@@ -126,7 +126,7 @@ func runSyncOrCheck(cfg config, streams IO) int {
 	if cfg.interactive && len(res.Added) > 0 && !cfg.dryRun {
 		overrides, err := promptAddedKeys(templateDoc, res.Added, streams)
 		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envkeep: interactive input failed: %v\n", err)
+			fmt.Fprintf(streams.Stderr, "envalign: interactive input failed: %v\n", err)
 			return ExitError
 		}
 		if len(overrides) > 0 {
@@ -143,7 +143,7 @@ func runSyncOrCheck(cfg config, streams IO) int {
 	}
 
 	if !res.Changed {
-		fmt.Fprintf(streams.Stdout, "envkeep: %s -> %s (already up to date; %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
+		fmt.Fprintf(streams.Stdout, "envalign: %s -> %s (already up to date; %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
 		return ExitOK
 	}
 
@@ -151,14 +151,14 @@ func runSyncOrCheck(cfg config, streams IO) int {
 	if cfg.backup && paths.TargetExists {
 		backupPath := paths.Target + ".bak"
 		if err := writeFileAtomic(backupPath, targetRaw, mode); err != nil {
-			fmt.Fprintf(streams.Stderr, "envkeep: write backup %s: %v\n", backupPath, err)
+			fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
 			return ExitError
 		}
-		fmt.Fprintf(streams.Stdout, "envkeep: backup written to %s\n", backupPath)
+		fmt.Fprintf(streams.Stdout, "envalign: backup written to %s\n", backupPath)
 	}
 
 	if err := writeFileAtomic(paths.Target, res.Output, mode); err != nil {
-		fmt.Fprintf(streams.Stderr, "envkeep: %v\n", err)
+		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
 	}
 
@@ -197,14 +197,14 @@ func promptAddedKeys(templateDoc *dotenv.Document, added []envsync.KeyChange, st
 
 func reportCheck(paths resolve.Paths, res *envsync.Result, strict bool, streams IO) int {
 	if res.InSync(strict) {
-		fmt.Fprintf(streams.Stdout, "envkeep check: %s -> %s (ok: %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
+		fmt.Fprintf(streams.Stdout, "envalign check: %s -> %s (ok: %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
 		for _, item := range res.Extra {
 			fmt.Fprintf(streams.Stdout, "  ~ %s (extra key not in template)\n", item.Key)
 		}
 		return ExitOK
 	}
 
-	fmt.Fprintf(streams.Stdout, "envkeep check: %s -> %s\n", paths.Template, paths.Target)
+	fmt.Fprintf(streams.Stdout, "envalign check: %s -> %s\n", paths.Template, paths.Target)
 	if !res.TargetExists {
 		fmt.Fprintf(streams.Stdout, "  ! target file does not exist (%s)\n", paths.Target)
 	}
@@ -224,10 +224,10 @@ func reportCheck(paths resolve.Paths, res *envsync.Result, strict bool, streams 
 
 func reportDryRun(paths resolve.Paths, res *envsync.Result, streams IO) {
 	if !res.Changed {
-		fmt.Fprintf(streams.Stdout, "envkeep (dry-run): %s -> %s (already up to date; %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
+		fmt.Fprintf(streams.Stdout, "envalign (dry-run): %s -> %s (already up to date; %s)\n", paths.Template, paths.Target, res.FormatSummaryLine())
 		return
 	}
-	fmt.Fprintf(streams.Stdout, "envkeep (dry-run): %s -> %s\n", paths.Template, paths.Target)
+	fmt.Fprintf(streams.Stdout, "envalign (dry-run): %s -> %s\n", paths.Template, paths.Target)
 	printChangeLines(res, true, streams.Stdout)
 	action := "would update"
 	if !res.TargetExists {
@@ -237,7 +237,7 @@ func reportDryRun(paths resolve.Paths, res *envsync.Result, streams IO) {
 }
 
 func reportApplied(paths resolve.Paths, res *envsync.Result, streams IO) {
-	fmt.Fprintf(streams.Stdout, "envkeep: %s -> %s\n", paths.Template, paths.Target)
+	fmt.Fprintf(streams.Stdout, "envalign: %s -> %s\n", paths.Template, paths.Target)
 	printChangeLines(res, false, streams.Stdout)
 	action := "updated"
 	if !res.TargetExists {
@@ -427,13 +427,13 @@ func parseArgs(args []string) (config, error) {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `envkeep - sync local .env files from a template without losing values or layout
+	fmt.Fprint(w, `envalign - sync local .env files from a template without losing values or layout
 
 Usage:
-  envkeep [sync] [flags] [<template> <target>]
-  envkeep check [flags] [<template> <target>]
-  envkeep version
-  envkeep help
+  envalign [sync] [flags] [<template> <target>]
+  envalign check [flags] [<template> <target>]
+  envalign version
+  envalign help
 
 Flags:
   -t, --template <path>  Template env file path (auto-detects .env.example, .env.sample, .env.template, .env.dist)

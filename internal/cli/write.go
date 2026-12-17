@@ -8,7 +8,7 @@ import (
 
 func writeFileAtomic(path string, content string, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".envkeep-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".envalign-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file for %s: %w", path, err)
 	}

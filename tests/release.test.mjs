@@ -139,12 +139,12 @@ test('API verifies repository identity, preserves request JSON and handles 404 o
       return '';
     }
     if (args[0] === 'repo') {
-      return '17-sss/envkeep\n';
+      return '17-sss/envalign\n';
     }
     assert.equal(options.input, JSON.stringify({name: 'release:patch'}));
     return '{}';
   };
-  const client = new GitHubApiClient({repositoryRoot: '.', run, environment: {GITHUB_REPOSITORY: '17-sss/envkeep'}});
+  const client = new GitHubApiClient({repositoryRoot: '.', run, environment: {GITHUB_REPOSITORY: '17-sss/envalign'}});
   client.verifyRepository();
   await client.createLabel({name: 'release:patch'});
   assert.throws(
@@ -165,7 +165,7 @@ test('API verifies repository identity, preserves request JSON and handles 404 o
 });
 
 function integrationFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'envkeep-release-test-'));
+  const root = mkdtempSync(join(tmpdir(), 'envalign-release-test-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const bare = join(root, 'remote.git');
   const cwd = join(root, 'checkout');
@@ -198,7 +198,7 @@ const args = process.argv.slice(2);
 const path = process.env.FAKE_GITHUB;
 const data = JSON.parse(fs.readFileSync(path, 'utf8'));
 let result = {};
-if (args[0] === 'repo') { process.stdout.write('17-sss/envkeep'); process.exit(0); }
+if (args[0] === 'repo') { process.stdout.write('17-sss/envalign'); process.exit(0); }
 if (args[0] === 'auth') { process.exit(0); }
 const method = args[args.indexOf('--method') + 1];
 const endpoint = args[args.indexOf('--method') + 2];
@@ -237,7 +237,7 @@ process.stdout.write(JSON.stringify(result));
     PATH: `${bin}:${process.env.PATH}`,
     FAKE_GITHUB: dataPath,
     GITHUB_ACTIONS: 'true',
-    GITHUB_REPOSITORY: '17-sss/envkeep',
+    GITHUB_REPOSITORY: '17-sss/envalign',
     GITHUB_EVENT_NAME: 'push',
     GITHUB_REF: 'refs/heads/main',
     GITHUB_SHA: merge,
@@ -354,7 +354,7 @@ test('real VERSION file and workflows preserve release automation boundaries', (
   assert.match(ci, /node --test tests\/release\.test\.mjs/u);
   assert.match(ci, /go vet \.\/\.\.\./u);
   assert.match(ci, /go test -race \.\/\.\.\./u);
-  assert.match(ci, /go build \.\/cmd\/envkeep/u);
+  assert.match(ci, /go build \.\/cmd\/envalign/u);
 });
 
 test('CI label events skip checks without cancelling unrelated in-progress work', () => {
@@ -388,7 +388,7 @@ test('CI label events skip checks without cancelling unrelated in-progress work'
     };
     assert.equal(runInNewContext(condition, context), spec.expected, JSON.stringify(spec));
     const actualGroup = group.replace(/\$\{\{(.*?)\}\}/gu, (_, expression) => runInNewContext(expression, context));
-    assert.equal(actualGroup, `envkeep-ci-42-${spec.sharedGroup ? 'check' : '999'}`, JSON.stringify(spec));
+    assert.equal(actualGroup, `envalign-ci-42-${spec.sharedGroup ? 'check' : '999'}`, JSON.stringify(spec));
   }
   assert.doesNotMatch(readFileSync('.github/workflows/release-check.yml', 'utf8'), /ci:skip/u);
   assert.equal(releaseDecision([{name: 'ci:skip'}, {name: 'release:none'}]), 'none');
