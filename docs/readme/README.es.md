@@ -1,0 +1,92 @@
+# Envkeep
+
+[English](../../README.md) | [한국어](./README.ko.md) | [日本語](./README.ja.md) | [简体中文](./README.zh-CN.md) | **Español**
+
+Envkeep es una CLI escrita en Go que sincroniza y verifica archivos `.env` locales ignorados por Git (como `.env` o `.env.local`) a partir de una plantilla actualizada (como `.env.example`, `.env.sample` o `.env.template`) sin perder valores existentes, comillas, valores multilínea ni comentarios.
+
+- **Seguro por defecto**: Conserva los valores locales existentes (incluido `KEY=` vacío a propósito). Las claves eliminadas de la plantilla se conservan al final en la sección `# --- Extra / Deprecated (not in template) ---`, salvo que se indique `--prune`.
+- **Análisis sin pérdida**: Mantiene signos `=` dentro de los valores, cadenas multilínea con comillas dobles/simples/invertidas (como claves PEM), comentarios en línea, valores activos en el lugar de claves opcionales comentadas (`# REDIS_URL=...`) y los marcadores CRLF/BOM.
+- **Sin exposición de secretos**: La salida de resumen, `--dry-run` y `check` muestra solo nombres de claves y conteos, nunca valores locales existentes.
+
+## Ejecuta tu primera sincronización
+
+Necesitas Go 1.23 o superior. Desde la raíz del repositorio, compila el binario y prueba con un directorio temporal.
+
+```sh
+go build -o ./bin/envkeep ./cmd/envkeep
+
+tmp=$(mktemp -d)
+cat <<'EOF' > "$tmp/.env.example"
+# --- Server ---
+PORT=3000 # local dev port
+NEW_FLAG=false
+# REDIS_URL=redis://localhost:6379
+EOF
+
+cat <<'EOF' > "$tmp/.env"
+PORT=8080
+REDIS_URL=redis://127.0.0.1:6379
+OLD_SECRET=keep-me
+EOF
+
+./bin/envkeep --dir "$tmp" --dry-run
+./bin/envkeep --dir "$tmp" --backup
+```
+
+`--dry-run` no modifica archivos y muestra que se añadiría `NEW_FLAG` y se conservaría `OLD_SECRET` en la sección extra. Al ejecutar con `--backup`, guarda el archivo original en `$tmp/.env.bak` y actualiza `$tmp/.env` de forma atómica:
+
+- `PORT` conserva `8080` y hereda el comentario en línea de la plantilla (`# local dev port`).
+- `NEW_FLAG=false` se inserta en su posición dentro de la plantilla.
+- `# REDIS_URL=...` se reemplaza en su lugar por el valor activo `REDIS_URL=redis://127.0.0.1:6379`.
+- `OLD_SECRET=keep-me` se conserva en la sección extra al final.
+
+Elimina el directorio temporal al terminar (`rm -rf "$tmp"`).
+
+## Detección automática y opciones principales
+
+Si omites las rutas de plantilla y destino, Envkeep busca en `--dir` (por defecto `.`):
+
+- **Plantillas**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
+- **Destinos**: `.env`, `.env.local` (usa `.env` por defecto si no existe ninguno)
+
+Si coinciden varios candidatos, Envkeep devuelve un error en lugar de adivinar. Indica las rutas con argumentos posicionales (`<template> <target>`) o con `-t`/`-o`:
+
+```sh
+./bin/envkeep .env.template .env.local
+./bin/envkeep sync --template .env.sample --target .env.local --backup
+```
+
+| Opción | Descripción |
+| --- | --- |
+| `-t, --template <path>` | Ruta del archivo plantilla |
+| `-o, --target <path>` | Ruta del archivo `.env` local de destino |
+| `-d, --dir <path>` | Directorio base para resolver rutas y autodetección (por defecto `.`) |
+| `-n, --dry-run` | Previsualiza los cambios sin modificar archivos |
+| `-c, --check` | Comprueba el estado de sincronización sin modificar archivos (igual que `envkeep check`) |
+| `--strict` | Con `check`/`--check`, también falla (código `1`) si existen claves extra |
+| `--prune` | Elimina claves ausentes de la plantilla en lugar de conservarlas en la sección extra |
+| `-b, --backup` | Crea `<target>.bak` antes de sobrescribir un destino existente |
+| `-i, --interactive` | Solicita por entrada estándar los valores de claves nuevas |
+| `-v, --version` | Muestra la versión integrada en `VERSION` (igual que `envkeep version`) |
+
+## Integración con Git hooks y CI (`check`)
+
+`envkeep check` devuelve `0` si está sincronizado, `1` si faltan claves requeridas o el archivo destino (o hay claves extra con `--strict`), y `2` ante errores de uso, análisis o E/S. Puedes conectarlo directamente a `lefthook`, `husky` o CI:
+
+```yaml
+# lefthook.yml
+post-merge:
+  commands:
+    envkeep:
+      run: envkeep check
+```
+
+## Verificación local
+
+```sh
+go vet ./...
+go test -race ./...
+node --test tests/release.test.mjs
+```
+
+[Documentación](../README.md) | [Gestión de versiones (coreano)](../release-management.md) | [Guía de desarrollo (coreano)](../../AGENTS.md) | [Licencia](../../LICENSE)
