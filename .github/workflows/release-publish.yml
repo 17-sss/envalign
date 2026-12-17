@@ -1,0 +1,50 @@
+name: Publish Envkeep Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged main PR number to retry (reuses its version commit)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: envkeep-release-main
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Configure release commit identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Bump VERSION and publish tag and Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_PR: ${{ inputs.pr_number }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "Run release recovery on main." >&2
+              exit 1
+            fi
+            node scripts/release.mjs publish --pr "${RETRY_PR}"
+          else
+            node scripts/release.mjs publish
+          fi

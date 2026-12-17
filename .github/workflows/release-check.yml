@@ -1,0 +1,28 @@
+name: Check Release Versions
+
+on:
+  pull_request:
+    branches: [main]
+    types: [synchronize, labeled, unlabeled, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  release-versions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for label edits to settle
+        if: github.event.action == 'labeled' || github.event.action == 'unlabeled'
+        run: sleep 30
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check VERSION and release decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release.mjs check --pr "${{ github.event.pull_request.number }}"

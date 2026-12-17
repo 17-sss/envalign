@@ -1,0 +1,29 @@
+# Build artifacts
+/envkeep
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test and coverage output
+*.test
+*.out
+coverage.*
+
+# Secrets and local environment (examples and synthetic fixtures remain trackable)
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+!**/testdata/**
+
+# Local tooling and OS files
+.DS_Store
+*.log
+/.cache/
+/artifacts/
