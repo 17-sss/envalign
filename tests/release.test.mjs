@@ -352,6 +352,9 @@ test('real VERSION file and workflows preserve release automation boundaries', (
   assert.match(labels, /node scripts\/release-labels\.mjs --apply/u);
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
   assert.match(ci, /node --test tests\/release\.test\.mjs/u);
+  assert.match(ci, /go vet \.\/\.\.\./u);
+  assert.match(ci, /go test -race \.\/\.\.\./u);
+  assert.match(ci, /go build \.\/cmd\/envkeep/u);
 });
 
 test('CI label events skip checks without cancelling unrelated in-progress work', () => {

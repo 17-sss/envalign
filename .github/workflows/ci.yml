@@ -30,5 +30,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
       - name: Test release automation
         run: node --test tests/release.test.mjs
+      - name: Vet Go packages
+        run: go vet ./...
+      - name: Test Go packages
+        run: go test -race ./...
+      - name: Build CLI binary
+        run: go build ./cmd/envkeep

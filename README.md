@@ -1,42 +1,92 @@
 # Envkeep
 
-Envkeep은 `.env.example` 같은 템플릿 파일이 업데이트되었을 때, `.gitignore`에 포함된 로컬 `.env`(또는 `.env.local`)의 기존 값·주석·레이아웃을 보존하면서 안전하게 동기화하고 검증하기 위한 Go CLI 도구입니다.
+**English** | [한국어](docs/readme/README.ko.md) | [日本語](docs/readme/README.ja.md) | [简体中文](docs/readme/README.zh-CN.md) | [Español](docs/readme/README.es.md)
 
-## 현재 저장소 상태
+Envkeep is a Go CLI that synchronizes and checks gitignored local env files (such as `.env` or `.env.local`) against an updated template (such as `.env.example`, `.env.sample`, or `.env.template`) without losing existing values, quotes, multiline entries, or comments.
 
-이 저장소는 초기 설정 단계이며, 현재 저장소 운영 기반과 PR 기반 릴리스 자동화가 먼저 구성되어 있습니다.
+- **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template are kept under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`.
+- **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
+- **No secret echo**: Summary, `--dry-run`, and `check` output print key names and counts only—never existing local secret values.
 
-* **준비됨**: [작업 지침](AGENTS.md), [라이선스](LICENSE), 단일 버전 파일([VERSION](VERSION)), PR 기반 버저닝·라벨 동기화 스크립트(`scripts/`), GitHub Actions 워크플로(`.github/workflows/`), 릴리스 자동화 테스트(`tests/release.test.mjs`)
-* **아직 없음**: Go 모듈(`go.mod`), `envkeep` CLI 바이너리(파서·동기화·`--check`), 배포 패키지
+## Sync your first env file
 
-## 지금 검증하기
-
-Node.js 22 이상과 Git이 있으면 외부 패키지 설치 없이 저장소 루트에서 릴리스 자동화 테스트를 바로 실행할 수 있습니다.
+Go 1.23 or later is required. From the repository root, build the binary and run a disposable example.
 
 ```sh
+go build -o ./bin/envkeep ./cmd/envkeep
+
+tmp=$(mktemp -d)
+cat <<'EOF' > "$tmp/.env.example"
+# --- Server ---
+PORT=3000 # local dev port
+NEW_FLAG=false
+# REDIS_URL=redis://localhost:6379
+EOF
+
+cat <<'EOF' > "$tmp/.env"
+PORT=8080
+REDIS_URL=redis://127.0.0.1:6379
+OLD_SECRET=keep-me
+EOF
+
+./bin/envkeep --dir "$tmp" --dry-run
+./bin/envkeep --dir "$tmp" --backup
+```
+
+`--dry-run` leaves files untouched and reports that `NEW_FLAG` would be added and `OLD_SECRET` would be kept in the extra section. Running with `--backup` saves the original file to `$tmp/.env.bak` and atomically updates `$tmp/.env`:
+
+- `PORT` keeps `8080` and inherits the template inline comment (`# local dev port`).
+- `NEW_FLAG=false` is inserted at its template position.
+- `# REDIS_URL=...` is replaced in place with the active value `REDIS_URL=redis://127.0.0.1:6379`.
+- `OLD_SECRET=keep-me` is preserved in the bottom extra section.
+
+Remove the temporary directory when done (`rm -rf "$tmp"`).
+
+## File auto-detection and flags
+
+When template and target paths are omitted, Envkeep checks `--dir` (default `.`) for:
+
+- **Templates**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
+- **Targets**: `.env`, `.env.local` (defaults to `.env` when neither exists)
+
+If more than one candidate matches, Envkeep exits with an error instead of guessing. Pass explicit positional paths (`<template> <target>`) or `-t`/`-o`:
+
+```sh
+./bin/envkeep .env.template .env.local
+./bin/envkeep sync --template .env.sample --target .env.local --backup
+```
+
+| Flag | Description |
+| --- | --- |
+| `-t, --template <path>` | Template env file path |
+| `-o, --target <path>` | Target local env file path |
+| `-d, --dir <path>` | Working directory for resolution and auto-detection (default `.`) |
+| `-n, --dry-run` | Preview changes without modifying files |
+| `-c, --check` | Check sync status without modifying files (same as `envkeep check`) |
+| `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
+| `--prune` | Remove target-only keys instead of preserving them in the extra section |
+| `-b, --backup` | Write `<target>.bak` before overwriting an existing target |
+| `-i, --interactive` | Prompt on stdin for values of newly added keys |
+| `-v, --version` | Print embedded `VERSION` (same as `envkeep version`) |
+
+## Git hooks and CI (`check`)
+
+`envkeep check` exits `0` when in sync, `1` when required keys or the target file are missing (or extra keys exist under `--strict`), and `2` on usage, parse, or I/O errors. Wire it directly into `lefthook`, `husky`, or CI:
+
+```yaml
+# lefthook.yml
+post-merge:
+  commands:
+    envkeep:
+      run: envkeep check
+```
+
+## Local verification
+
+```sh
+go vet ./...
+go test -race ./...
 node --test tests/release.test.mjs
 ```
 
-성공하면 SemVer 검증, 라벨 규칙, 임시 Git 저장소 기반 릴리스 시뮬레이션, 워크플로 계약 테스트가 모두 통과하고 종료 코드 `0`으로 끝납니다. 이 명령은 현재 작업 트리나 원격 저장소를 변경하지 않습니다.
-
-GitHub 원격 저장소를 연결하고 `gh`에 로그인한 상태라면 아래 명령으로 관리 대상 릴리스 라벨 변경 예정 내역을 미리 볼 수 있습니다. 실제 적용은 `--apply`를 붙입니다.
-
-```sh
-node scripts/release-labels.mjs
-```
-
-## 계획된 CLI 범위
-
-Go 구현 단계에서 아래 동작을 순서대로 구축할 예정입니다.
-
-| 영역 | 계획 |
-| --- | --- |
-| 유연한 파일 지정 | `.env.example`·`.env.sample`·`.env.template` 등 템플릿과 `.env`·`.env.local` 등 타겟 파일명 명시 및 안전한 자동 탐지 |
-| 무손실 파싱 | 멀티라인 따옴표 값, 값 내부 `=`, 인라인 주석, 주석 처리된 옵션 키, 빈 값(`KEY=`)과 키 미존재 구분 |
-| 안전 우선 동기화 | 템플릿의 순서·주석 유지, 기존 로컬 값 보존, 템플릿에서 제거된 키는 기본 보존 후 명시적 제거 옵션 및 `--dry-run` 제공 |
-| 훅·CI 연동 | 누락·불일치 시 0이 아닌 종료 코드를 반환하는 `--check` 모드로 `lefthook`, `husky`, CI에 연결 |
-
-## 관련 문서
-
-* [릴리스 관리](docs/release-management.md) — PR 라벨 규칙, `VERSION` 갱신, `vX.Y.Z` 태그·Release 자동화, `ci:skip` 정책
-* [작업 지침](AGENTS.md) — 설계 경계, Git 브랜치·커밋 규칙, 검증 기준
+[Documentation](docs/README.md) | [Release management (Korean)](docs/release-management.md) | [Agent guide (Korean)](AGENTS.md) | [License](LICENSE)

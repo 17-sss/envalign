@@ -72,5 +72,4 @@ node scripts/release-labels.mjs --apply
 `release:none`은 버전 발행만 생략하며, `ci:skip`은 `release:*` 라벨을 대신하지 않는다.
 `main` push에서는 `ci:skip` 여부와 관계없이 기본 `CI`를 실행한다.
 
-현재 기본 `CI`는 `node --test tests/release.test.mjs`를 실행한다.
-Go 모듈이 추가되면 `go vet`, `go test`, `go build` 검사를 기본 `CI`에 함께 편입한다.
+기본 `CI`는 `node --test tests/release.test.mjs`, `go vet ./...`, `go test -race ./...`, `go build ./cmd/envkeep`를 실행한다.
