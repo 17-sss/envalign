@@ -2,10 +2,10 @@ import {execFileSync} from 'node:child_process';
 import {createHash, timingSafeEqual} from 'node:crypto';
 import {
   accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync,
-  mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync,
+  mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import {homedir} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {dirname, join} from 'node:path';
 
 export const GITHUB_REPOSITORY = '17-sss/envalign';
 
@@ -256,11 +256,16 @@ export async function ensureBinary({
 }) {
   const overridePath = env.ENVALIGN_BINARY_PATH?.trim();
   if (overridePath) {
-    const resolvedOverride = resolve(overridePath);
-    if (!isRegularFile(resolvedOverride)) {
+    let stat;
+    try {
+      stat = lstatSync(overridePath);
+    } catch {
       throw new Error(`ENVALIGN_BINARY_PATH does not point to an existing file: ${overridePath}`);
     }
-    return resolvedOverride;
+    if (!stat.isFile()) {
+      throw new Error(`ENVALIGN_BINARY_PATH does not point to a regular file: ${overridePath}`);
+    }
+    return realpathSync.native(overridePath);
   }
 
   const target = resolvePlatformTarget(platform, arch);

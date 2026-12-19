@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -111,13 +111,61 @@ test('platform mapping, archive names and checksum verification', () => {
   );
 });
 
-test('ENVALIGN_BINARY_PATH resolves bare relative filename to an absolute path', async () => {
+test('ENVALIGN_BINARY_PATH validates the raw filesystem path before canonicalizing', async (t) => {
   const resolved = await ensureBinary({
     version: '0.4.0',
     pkgRoot: repositoryRoot,
     env: isolatedEnv({ENVALIGN_BINARY_PATH: 'package.json'}),
   });
-  assert.equal(resolved, resolve('package.json'));
+  assert.equal(resolved, realpathSync.native('package.json'));
+
+  // Directory-qualified and non-existent traversal paths must be rejected.
+  await assert.rejects(
+    ensureBinary({
+      version: '0.4.0',
+      pkgRoot: repositoryRoot,
+      env: isolatedEnv({ENVALIGN_BINARY_PATH: './bin/envalign.js/'}),
+    }),
+    /ENVALIGN_BINARY_PATH/u,
+  );
+  await assert.rejects(
+    ensureBinary({
+      version: '0.4.0',
+      pkgRoot: repositoryRoot,
+      env: isolatedEnv({ENVALIGN_BINARY_PATH: './missing-dir-does-not-exist/../bin/envalign.js'}),
+    }),
+    /ENVALIGN_BINARY_PATH/u,
+  );
+
+  // Symlinked parent with ".." must follow kernel semantics to the real target file,
+  // while a final symlink to a binary must still be rejected.
+  const root = mkdtempSync(join(tmpdir(), 'envalign-bin-override-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const realDir = join(root, 'other', 'child');
+  mkdirSync(realDir, {recursive: true});
+  const realBin = join(root, 'other', 'mybin');
+  writeFileSync(realBin, '#!/bin/sh\n');
+  const workDir = join(root, 'work');
+  mkdirSync(workDir);
+  writeFileSync(join(workDir, 'mybin'), '#!/bin/sh\n');
+  symlinkSync(realDir, join(workDir, 'link'));
+  symlinkSync(realBin, join(workDir, 'bin-link'));
+
+  const resolvedViaLink = await ensureBinary({
+    version: '0.4.0',
+    pkgRoot: repositoryRoot,
+    env: isolatedEnv({ENVALIGN_BINARY_PATH: `${workDir}/link/../mybin`}),
+  });
+  assert.equal(resolvedViaLink, realpathSync.native(realBin));
+
+  await assert.rejects(
+    ensureBinary({
+      version: '0.4.0',
+      pkgRoot: repositoryRoot,
+      env: isolatedEnv({ENVALIGN_BINARY_PATH: join(workDir, 'bin-link')}),
+    }),
+    /regular file/u,
+  );
 });
 
 test('release asset gate validates upload state, size, and SHA256SUMS hash integrity', async () => {
