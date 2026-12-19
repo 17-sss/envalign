@@ -913,8 +913,21 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "parent directory") {
 		t.Fatalf("expected backup write to abort on parent replacement, got: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(otherDir, ".env.bak")); !os.IsNotExist(err) {
-		t.Fatal("backup was written into redirected parent directory")
+	otherEntries, err := os.ReadDir(otherDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherEntries) != 0 {
+		t.Fatalf("redirected directory should remain untouched, found: %v", otherEntries)
+	}
+	if runtime.GOOS == "linux" {
+		movedEntries, err := os.ReadDir(movedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(movedEntries) != 1 || movedEntries[0].Name() != ".env" {
+			t.Fatalf("moved directory should have no leftover temp files, found: %v", movedEntries)
+		}
 	}
 }
 
