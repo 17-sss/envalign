@@ -1884,6 +1884,192 @@ func TestCLIInteractiveAbortsWhenTemplateOrConfigChangesDuringPrompting(t *testi
 			t.Fatalf("target was modified despite symlink template retargeting: %q", string(got))
 		}
 	})
+
+	t.Run("template_parent_traversal_symlink_changed", func(t *testing.T) {
+		dir := t.TempDir()
+		aSub := filepath.Join(dir, "a", "sub")
+		bSub := filepath.Join(dir, "b", "sub")
+		for _, d := range []string{aSub, bSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a", "t"), []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b", "t"), []byte("NEW=\nKEEP=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "current")
+		if err := os.Symlink(aSub, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		tgtPath := filepath.Join(dir, "target")
+		if err := os.WriteFile(tgtPath, []byte("KEEP=local\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i", "--prune", "current/../t", "target"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(link)
+					_ = os.Symlink(bSub, link)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "template") || !strings.Contains(errBuf.String(), "changed destination") {
+			t.Fatalf("expected template traversal destination change abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		got, _ := os.ReadFile(tgtPath)
+		if string(got) != "KEEP=local\n" {
+			t.Fatalf("KEEP=local was pruned despite symlink swap before '..': %q", string(got))
+		}
+	})
+
+	t.Run("target_parent_traversal_symlink_changed", func(t *testing.T) {
+		dir := t.TempDir()
+		aSub := filepath.Join(dir, "a", "sub")
+		bSub := filepath.Join(dir, "b", "sub")
+		for _, d := range []string{aSub, bSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tplPath := filepath.Join(dir, "tpl")
+		if err := os.WriteFile(tplPath, []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		aOut := filepath.Join(dir, "a", "out")
+		bOut := filepath.Join(dir, "b", "out")
+		if err := os.WriteFile(aOut, []byte("KEEP=a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bOut, []byte("KEEP=b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "current")
+		if err := os.Symlink(aSub, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i", "tpl", "current/../out"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(link)
+					_ = os.Symlink(bSub, link)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "target") || !strings.Contains(errBuf.String(), "changed destination") {
+			t.Fatalf("expected target traversal destination change abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		gotA, _ := os.ReadFile(aOut)
+		gotB, _ := os.ReadFile(bOut)
+		if string(gotA) != "KEEP=a\n" || string(gotB) != "KEEP=b\n" {
+			t.Fatalf("target modified despite symlink swap before '..': a=%q b=%q", string(gotA), string(gotB))
+		}
+	})
+
+	t.Run("config_parent_traversal_symlink_changed", func(t *testing.T) {
+		dir := t.TempDir()
+		aSub := filepath.Join(dir, "a", "sub")
+		bSub := filepath.Join(dir, "b", "sub")
+		for _, d := range []string{aSub, bSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgContent := `{"prune": true, "targets": [{"template": ".env.example", "target": ".env"}]}`
+		for _, sub := range []string{"a", "b"} {
+			if err := os.WriteFile(filepath.Join(dir, sub, ".envalign.json"), []byte(cfgContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sub, ".env.example"), []byte("NEW=\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sub, ".env"), []byte("KEEP="+sub+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(dir, "current")
+		if err := os.Symlink(aSub, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i", "--config", "current/../.envalign.json"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(link)
+					_ = os.Symlink(bSub, link)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "config") || !strings.Contains(errBuf.String(), "changed destination") {
+			t.Fatalf("expected config traversal destination change abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		gotA, _ := os.ReadFile(filepath.Join(dir, "a", ".env"))
+		gotB, _ := os.ReadFile(filepath.Join(dir, "b", ".env"))
+		if string(gotA) != "KEEP=a\n" || string(gotB) != "KEEP=b\n" {
+			t.Fatalf("targets modified despite config traversal symlink swap: a=%q b=%q", string(gotA), string(gotB))
+		}
+	})
+
+	t.Run("dir_parent_traversal_symlink_changed", func(t *testing.T) {
+		dir := t.TempDir()
+		aSub := filepath.Join(dir, "a", "sub")
+		bSub := filepath.Join(dir, "b", "sub")
+		for _, d := range []string{aSub, bSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, sub := range []string{"a", "b"} {
+			if err := os.WriteFile(filepath.Join(dir, sub, ".env.example"), []byte("NEW=\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, sub, ".env"), []byte("KEEP="+sub+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(dir, "current")
+		if err := os.Symlink(aSub, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+
+		var out, errBuf bytes.Buffer
+		rawDir := dir + string(os.PathSeparator) + "current" + string(os.PathSeparator) + ".."
+		code := Run([]string{"sync", "--dir", rawDir, "-i", "--prune"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(link)
+					_ = os.Symlink(bSub, link)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "changed destination") {
+			t.Fatalf("expected --dir traversal destination change abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		gotA, _ := os.ReadFile(filepath.Join(dir, "a", ".env"))
+		gotB, _ := os.ReadFile(filepath.Join(dir, "b", ".env"))
+		if string(gotA) != "KEEP=a\n" || string(gotB) != "KEEP=b\n" {
+			t.Fatalf("targets modified despite --dir traversal symlink swap: a=%q b=%q", string(gotA), string(gotB))
+		}
+	})
 }
 
 func TestCLIVersionAndHelp(t *testing.T) {

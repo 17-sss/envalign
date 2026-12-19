@@ -66,6 +66,9 @@ type Target struct {
 type ResolvedTarget struct {
 	Name          string
 	Paths         resolve.Paths
+	RawDir        string
+	RawTemplate   string
+	RawTarget     string
 	Strict        bool
 	DisallowEmpty bool
 	Prune         bool
@@ -218,6 +221,9 @@ func Load(configPath string) (*Loaded, error) {
 		resolved = append(resolved, ResolvedTarget{
 			Name:          name,
 			Paths:         paths,
+			RawDir:        entry.Dir.value,
+			RawTemplate:   entry.Template.value,
+			RawTarget:     entry.Target.value,
 			Strict:        boolOr(entry.Strict, raw.Strict),
 			DisallowEmpty: boolOr(entry.DisallowEmpty, raw.DisallowEmpty),
 			Prune:         boolOr(entry.Prune, raw.Prune),

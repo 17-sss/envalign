@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/17-sss/envalign/internal/resolve"
 )
 
 const backupFileMode os.FileMode = 0o600
@@ -25,25 +27,79 @@ type entrySnapshot struct {
 	fileACL  fileACL
 }
 
+type pathResolution struct {
+	anchor   string
+	steps    []string
+	expected string
+}
+
+func absFromAnchor(anchor, p string) string {
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if anchor != "" {
+		return filepath.Clean(filepath.Join(anchor, p))
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
+}
+
+func (r pathResolution) displayPath() string {
+	for i := len(r.steps) - 1; i >= 0; i-- {
+		if r.steps[i] != "" {
+			return r.steps[i]
+		}
+	}
+	return r.expected
+}
+
+func (r pathResolution) verify(kind string) error {
+	if len(r.steps) == 0 || r.expected == "" {
+		return nil
+	}
+	cur := r.anchor
+	for _, step := range r.steps {
+		if step == "" {
+			continue
+		}
+		next, err := resolve.ResolvePath(cur, step)
+		if err != nil {
+			return fmt.Errorf("%s path %s can no longer be resolved: %w", kind, r.displayPath(), err)
+		}
+		cur = next
+	}
+	if absFromAnchor(r.anchor, cur) != r.expected {
+		return fmt.Errorf("%s path %s changed destination while envalign was running (now resolves to %s instead of %s); aborting (rerun envalign)", kind, r.displayPath(), cur, r.expected)
+	}
+	return nil
+}
+
 type inputFileSnapshot struct {
 	kind      string
 	path      string
 	canonPath string
 	fileInfo  os.FileInfo
 	raw       string
+	pathRes   pathResolution
 }
 
 type targetSnapshot struct {
-	path        string
-	dh          *dirHandle
-	parentCanon string
-	target      entrySnapshot
-	trackBackup bool
-	backup      entrySnapshot
-	hasTemplate bool
-	template    inputFileSnapshot
-	hasConfig   bool
-	config      inputFileSnapshot
+	path          string
+	dh            *dirHandle
+	parentCanon   string
+	targetPathRes pathResolution
+	target        entrySnapshot
+	trackBackup   bool
+	backup        entrySnapshot
+	hasTemplate   bool
+	template      inputFileSnapshot
+	hasConfig     bool
+	config        inputFileSnapshot
 }
 
 // captureInputSnapshot reads a read-only input file (template or config, which
@@ -125,6 +181,9 @@ func captureInputSnapshot(kind, path string) (inputFileSnapshot, error) {
 }
 
 func verifyInputSnapshot(snap inputFileSnapshot) error {
+	if err := snap.pathRes.verify(snap.kind); err != nil {
+		return err
+	}
 	cur, err := captureInputSnapshot(snap.kind, snap.path)
 	if err != nil {
 		return err
@@ -136,6 +195,9 @@ func verifyInputSnapshot(snap inputFileSnapshot) error {
 }
 
 func verifyInputSnapshotFast(snap inputFileSnapshot) error {
+	if err := snap.pathRes.verify(snap.kind); err != nil {
+		return err
+	}
 	curInfo, err := os.Stat(snap.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -296,6 +358,9 @@ func ensureWritableEntry(dh *dirHandle, base, fullPath string) error {
 }
 
 func verifyParentDir(snap targetSnapshot) error {
+	if err := snap.targetPathRes.verify("target"); err != nil {
+		return err
+	}
 	parent := filepath.Dir(snap.path)
 	if snap.dh != nil {
 		same, err := snap.dh.sameAsPath(parent)

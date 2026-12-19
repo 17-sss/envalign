@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -46,12 +47,14 @@ type cliOptions struct {
 }
 
 type targetJob struct {
-	name          string
-	paths         resolve.Paths
-	strict        bool
-	disallowEmpty bool
-	prune         bool
-	backup        bool
+	name            string
+	paths           resolve.Paths
+	templatePathRes pathResolution
+	targetPathRes   pathResolution
+	strict          bool
+	disallowEmpty   bool
+	prune           bool
+	backup          bool
 }
 
 type preparedJob struct {
@@ -97,7 +100,13 @@ func Run(args []string, streams IO) int {
 }
 
 func runSyncOrCheck(opts cliOptions, streams IO) int {
-	jobs, configPath, configRaw, err := buildTargetJobs(opts)
+	origCwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(streams.Stderr, "envalign: resolve working directory: %v\n", err)
+		return ExitError
+	}
+
+	jobs, configPath, configRaw, configPathRes, err := buildTargetJobs(opts, origCwd)
 	if err != nil {
 		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
@@ -121,13 +130,22 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	var configSnap inputFileSnapshot
 	hasConfigSnap := false
 	if needSnapshots && configPath != "" {
+		if err := configPathRes.verify("config"); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
 		configSnap, err = captureInputSnapshot("config", configPath)
 		if err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
+		configSnap.pathRes = configPathRes
 		if configSnap.raw != configRaw {
 			fmt.Fprintf(streams.Stderr, "envalign: config %s changed while envalign was running; aborting (rerun envalign)\n", configPath)
+			return ExitError
+		}
+		if err := configSnap.pathRes.verify("config"); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
 		hasConfigSnap = true
@@ -137,8 +155,17 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		var templateRaw string
 		var templateSnap inputFileSnapshot
 		if needSnapshots {
+			if err := job.templatePathRes.verify("template"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
 			templateSnap, err = captureInputSnapshot("template", job.paths.Template)
 			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			templateSnap.pathRes = job.templatePathRes
+			if err := templateSnap.pathRes.verify("template"); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
@@ -180,16 +207,26 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		var targetDoc *dotenv.Document
 		var snapshot targetSnapshot
 		if needSnapshots {
+			if err := job.targetPathRes.verify("target"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
 			snapshot, err = openTargetSnapshot(job.paths.Target, job.paths.TargetExists, job.backup)
 			if err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
+			snapshot.targetPathRes = job.targetPathRes
 			snapshot.hasTemplate = true
 			snapshot.template = templateSnap
 			if hasConfigSnap {
 				snapshot.hasConfig = true
 				snapshot.config = configSnap
+			}
+			if err := snapshot.targetPathRes.verify("target"); err != nil {
+				snapshot.close()
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
 			}
 			targetRaw = snapshot.target.raw
 		} else if job.paths.TargetExists {
@@ -414,24 +451,34 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	return ExitOK
 }
 
-func buildTargetJobs(opts cliOptions) ([]targetJob, string, string, error) {
+func buildTargetJobs(opts cliOptions, origCwd string) ([]targetJob, string, string, pathResolution, error) {
 	if opts.configPath != "" {
 		resolvedConfig, err := cfgpkg.ResolvePath(opts.dir, opts.configPath)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", pathResolution{}, err
 		}
-		jobs, raw, err := loadConfigJobs(resolvedConfig, opts)
-		return jobs, resolvedConfig, raw, err
+		cfgRes := pathResolution{
+			anchor:   origCwd,
+			steps:    []string{opts.dir, opts.configPath},
+			expected: absFromAnchor(origCwd, resolvedConfig),
+		}
+		jobs, raw, err := loadConfigJobs(resolvedConfig, opts, origCwd)
+		return jobs, resolvedConfig, raw, cfgRes, err
 	}
 
 	if opts.template == "" && opts.target == "" {
 		discovered, found, err := cfgpkg.Discover(opts.dir)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", pathResolution{}, err
 		}
 		if found {
-			jobs, raw, err := loadConfigJobs(discovered, opts)
-			return jobs, discovered, raw, err
+			cfgRes := pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, cfgpkg.DefaultFileName},
+				expected: absFromAnchor(origCwd, discovered),
+			}
+			jobs, raw, err := loadConfigJobs(discovered, opts, origCwd)
+			return jobs, discovered, raw, cfgRes, err
 		}
 	}
 
@@ -441,30 +488,68 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, string, string, error) {
 		Target:   opts.target,
 	})
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", pathResolution{}, err
+	}
+
+	tplStep := opts.template
+	if tplStep == "" {
+		tplStep = filepath.Base(paths.Template)
+	}
+	tgtStep := opts.target
+	if tgtStep == "" {
+		tgtStep = filepath.Base(paths.Target)
 	}
 
 	return []targetJob{
 		{
-			paths:         paths,
+			paths: paths,
+			templatePathRes: pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, tplStep},
+				expected: absFromAnchor(origCwd, paths.Template),
+			},
+			targetPathRes: pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, tgtStep},
+				expected: absFromAnchor(origCwd, paths.Target),
+			},
 			strict:        opts.strict,
 			disallowEmpty: opts.disallowEmpty,
 			prune:         opts.prune,
 			backup:        opts.backup,
 		},
-	}, "", "", nil
+	}, "", "", pathResolution{}, nil
 }
 
-func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, string, error) {
+func loadConfigJobs(configPath string, opts cliOptions, origCwd string) ([]targetJob, string, error) {
 	loaded, err := cfgpkg.Load(configPath)
 	if err != nil {
 		return nil, "", err
 	}
+	configDir := filepath.Dir(absFromAnchor(origCwd, loaded.Path))
 	jobs := make([]targetJob, 0, len(loaded.Targets))
 	for _, t := range loaded.Targets {
+		tplStep := t.RawTemplate
+		if tplStep == "" {
+			tplStep = filepath.Base(t.Paths.Template)
+		}
+		tgtStep := t.RawTarget
+		if tgtStep == "" {
+			tgtStep = filepath.Base(t.Paths.Target)
+		}
 		jobs = append(jobs, targetJob{
-			name:          t.Name,
-			paths:         t.Paths,
+			name:  t.Name,
+			paths: t.Paths,
+			templatePathRes: pathResolution{
+				anchor:   configDir,
+				steps:    []string{t.RawDir, tplStep},
+				expected: absFromAnchor(origCwd, t.Paths.Template),
+			},
+			targetPathRes: pathResolution{
+				anchor:   configDir,
+				steps:    []string{t.RawDir, tgtStep},
+				expected: absFromAnchor(origCwd, t.Paths.Target),
+			},
 			strict:        opts.strict || t.Strict,
 			disallowEmpty: opts.disallowEmpty || t.DisallowEmpty,
 			prune:         opts.prune || t.Prune,
