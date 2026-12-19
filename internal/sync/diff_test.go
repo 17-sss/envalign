@@ -241,3 +241,32 @@ func TestComputeDiffOpsReconstructsTargetAcrossRandomInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeDiffOpsFallsBackCleanlyWhenTraceBudgetExceeded(t *testing.T) {
+	a := []string{"HEAD", "OLD_1", "OLD_2", "OLD_3", "OLD_4", "TAIL"}
+	b := []string{"HEAD", "NEW_1", "NEW_2", "NEW_3", "NEW_4", "TAIL"}
+
+	ops := computeDiffOpsWithBudget(a, b, 10)
+	var rebuiltOld, rebuiltNew []string
+	for _, op := range ops {
+		switch op.kind {
+		case opEqual:
+			rebuiltOld = append(rebuiltOld, op.line)
+			rebuiltNew = append(rebuiltNew, op.line)
+		case opDelete:
+			rebuiltOld = append(rebuiltOld, op.line)
+		case opInsert:
+			rebuiltNew = append(rebuiltNew, op.line)
+		}
+	}
+	if strings.Join(rebuiltOld, ",") != strings.Join(a, ",") {
+		t.Fatalf("fallback old mismatch: got %v want %v", rebuiltOld, a)
+	}
+	if strings.Join(rebuiltNew, ",") != strings.Join(b, ",") {
+		t.Fatalf("fallback new mismatch: got %v want %v", rebuiltNew, b)
+	}
+	// Common prefix and suffix must remain unchanged even under fallback.
+	if ops[0].kind != opEqual || ops[0].line != "HEAD" || ops[len(ops)-1].kind != opEqual || ops[len(ops)-1].line != "TAIL" {
+		t.Fatalf("expected prefix/suffix preserved in fallback, got %+v", ops)
+	}
+}

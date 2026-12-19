@@ -22,6 +22,7 @@ const (
 	RedactedUnknownLine = "<redacted unknown line>"
 
 	defaultDiffContext = 3
+	maxDiffTraceInts   = 4_000_000
 )
 
 // MaskedDiff returns a unified diff preview between target and synced output with
@@ -203,6 +204,40 @@ type diffOp struct {
 }
 
 func computeDiffOps(a, b []string) []diffOp {
+	return computeDiffOpsWithBudget(a, b, maxDiffTraceInts)
+}
+
+func computeDiffOpsWithBudget(a, b []string, traceBudget int) []diffOp {
+	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil
+	}
+
+	// Trim matching prefix and suffix so large files with localized edits stay tiny.
+	prefix := 0
+	for prefix < n && prefix < m && a[prefix] == b[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < n-prefix && suffix < m-prefix && a[n-1-suffix] == b[m-1-suffix] {
+		suffix++
+	}
+
+	midA := a[prefix : n-suffix]
+	midB := b[prefix : m-suffix]
+
+	ops := make([]diffOp, 0, n+m)
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, diffOp{kind: opEqual, line: a[i]})
+	}
+	ops = append(ops, myersMiddleOps(midA, midB, traceBudget)...)
+	for i := n - suffix; i < n; i++ {
+		ops = append(ops, diffOp{kind: opEqual, line: a[i]})
+	}
+	return annotateLineNumbers(ops)
+}
+
+func myersMiddleOps(a, b []string, traceBudget int) []diffOp {
 	n, m := len(a), len(b)
 	if n == 0 && m == 0 {
 		return nil
@@ -212,26 +247,33 @@ func computeDiffOps(a, b []string) []diffOp {
 		for i, s := range b {
 			ops[i] = diffOp{kind: opInsert, line: s}
 		}
-		return annotateLineNumbers(ops)
+		return ops
 	}
 	if m == 0 {
 		ops := make([]diffOp, n)
 		for i, s := range a {
 			ops[i] = diffOp{kind: opDelete, line: s}
 		}
-		return annotateLineNumbers(ops)
+		return ops
 	}
 
 	maxD := n + m
 	offset := maxD
 	v := make([]int, 2*maxD+1)
+	// Store only the active diagonal slice [-d..+d] per step to bound memory tightly.
 	trace := make([][]int, 0, 16)
+	traceInts := 0
 
 	found := false
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, len(v))
-		copy(snap, v)
+		windowLen := 2*d + 1
+		if traceBudget > 0 && traceInts+windowLen > traceBudget {
+			return fallbackReplaceOps(a, b)
+		}
+		snap := make([]int, windowLen)
+		copy(snap, v[offset-d:offset+d+1])
 		trace = append(trace, snap)
+		traceInts += windowLen
 
 		for k := -d; k <= d; k += 2 {
 			var x int
@@ -260,14 +302,15 @@ func computeDiffOps(a, b []string) []diffOp {
 	x, y := n, m
 	for d := len(trace) - 1; d > 0; d-- {
 		prev := trace[d]
+		prevOffset := d
 		k := x - y
 		var prevK int
-		if k == -d || (k != d && prev[offset+k-1] < prev[offset+k+1]) {
+		if k == -d || (k != d && prev[prevOffset+k-1] < prev[prevOffset+k+1]) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := prev[offset+prevK]
+		prevX := prev[prevOffset+prevK]
 		prevY := prevX - prevK
 
 		for x > prevX && y > prevY {
@@ -292,7 +335,18 @@ func computeDiffOps(a, b []string) []diffOp {
 	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 		rev[i], rev[j] = rev[j], rev[i]
 	}
-	return annotateLineNumbers(rev)
+	return rev
+}
+
+func fallbackReplaceOps(a, b []string) []diffOp {
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for _, s := range a {
+		ops = append(ops, diffOp{kind: opDelete, line: s})
+	}
+	for _, s := range b {
+		ops = append(ops, diffOp{kind: opInsert, line: s})
+	}
+	return ops
 }
 
 func annotateLineNumbers(ops []diffOp) []diffOp {
