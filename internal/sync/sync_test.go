@@ -367,6 +367,12 @@ func TestSyncDuplicateActiveTemplateKeyRemainsIdempotent(t *testing.T) {
 	if secondOverride.Changed || secondOverride.Output != firstOverride.Output {
 		t.Fatalf("duplicate active template key with override not idempotent:\n--- first ---\n%q\n--- second ---\n%q", firstOverride.Output, secondOverride.Output)
 	}
+
+	firstExisting := Sync(templateDoc, mustParse(t, "A=custom\n"), Options{})
+	secondExisting := Sync(templateDoc, mustParse(t, firstExisting.Output), Options{})
+	if secondExisting.Changed || secondExisting.Output != firstExisting.Output {
+		t.Fatalf("duplicate active template key with existing target not idempotent:\n--- first ---\n%q\n--- second ---\n%q", firstExisting.Output, secondExisting.Output)
+	}
 }
 
 func TestSyncTemplateWithTrailingWhitespaceIsIdempotentOnFirstRun(t *testing.T) {

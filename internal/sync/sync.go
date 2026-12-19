@@ -139,13 +139,20 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 			maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
 
 		case dotenv.KindAssignment:
+			effective := templateActiveKeys[entry.Key]
 			if existing, ok := targetActive[entry.Key]; ok {
 				consumed[entry.Key] = true
 				exportPrefix := entry.ExportPrefix
 				if exportPrefix == "" {
+					exportPrefix = effective.ExportPrefix
+				}
+				if exportPrefix == "" {
 					exportPrefix = existing.ExportPrefix
 				}
 				inlineComment := existing.InlineComment
+				if inlineComment == "" {
+					inlineComment = effective.InlineComment
+				}
 				if inlineComment == "" {
 					inlineComment = entry.InlineComment
 				}
@@ -187,7 +194,6 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 			// Key missing in target: use override if supplied (interactive mode), else template default.
 			// Share effective export prefix and inline comment selection across both branches
 			// so templates with duplicate active keys stay idempotent even under direct API calls.
-			effective := templateActiveKeys[entry.Key]
 			exportPrefix := entry.ExportPrefix
 			if exportPrefix == "" {
 				exportPrefix = effective.ExportPrefix
