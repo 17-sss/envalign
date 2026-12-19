@@ -698,7 +698,7 @@ func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil)
+	_, err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil)
 	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
 		t.Fatalf("expected atomic creation conflict error, got: %v", err)
 	}
@@ -720,7 +720,7 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	}
 	defer snap.close()
 
-	err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, func() error {
+	_, err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, func() error {
 		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
 		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
 			t.Fatal(wErr)
@@ -839,10 +839,12 @@ func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
 
 	var out, errBuf bytes.Buffer
 	var renameErr, symlinkErr error
+	callbackRan := false
 	renamed := false
 	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
 		Stdin: &hookReader{
 			onRead: func() {
+				callbackRan = true
 				renameErr = os.Rename(appDir, movedDir)
 				if renameErr == nil {
 					renamed = true
@@ -854,8 +856,11 @@ func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
 		Stdout: &out,
 		Stderr: &errBuf,
 	})
+	if !callbackRan {
+		t.Fatalf("expected interactive prompt callback to run (code=%d stderr=%q)", code, errBuf.String())
+	}
 	if !renamed {
-		if runtime.GOOS == "windows" {
+		if isExpectedOpenDirRenameBlock(renameErr) {
 			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
 		}
 		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
@@ -921,8 +926,10 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 
 	backupPath := tgtPath + ".bak"
 	var renameErr, symlinkErr error
+	callbackRan := false
 	renamed := false
-	err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
+	_, err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
+		callbackRan = true
 		renameErr = os.Rename(appDir, movedDir)
 		if renameErr == nil {
 			renamed = true
@@ -930,8 +937,11 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 		}
 		return verifyTargetSnapshot(snap)
 	})
+	if !callbackRan {
+		t.Fatalf("expected beforeReplace callback to run (err=%v)", err)
+	}
 	if !renamed {
-		if runtime.GOOS == "windows" {
+		if isExpectedOpenDirRenameBlock(renameErr) {
 			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
 		}
 		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
@@ -973,10 +983,12 @@ func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) 
 
 	var out, errBuf bytes.Buffer
 	var renameErr, mkdirErr error
+	callbackRan := false
 	renamed := false
 	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
 		Stdin: &hookReader{
 			onRead: func() {
+				callbackRan = true
 				renameErr = os.Rename(appDir, movedDir)
 				if renameErr == nil {
 					renamed = true
@@ -988,8 +1000,11 @@ func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) 
 		Stdout: &out,
 		Stderr: &errBuf,
 	})
+	if !callbackRan {
+		t.Fatalf("expected interactive prompt callback to run (code=%d stderr=%q)", code, errBuf.String())
+	}
 	if !renamed {
-		if runtime.GOOS == "windows" {
+		if isExpectedOpenDirRenameBlock(renameErr) {
 			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
 		}
 		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
@@ -1028,7 +1043,7 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 	defer snap.close()
 
 	checkedTempPerm := false
-	err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), func() error {
+	_, err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), func() error {
 		// Verify temp file stays strictly 0600 before snapshot verification completes.
 		entries, rErr := os.ReadDir(dir)
 		if rErr != nil {
@@ -1202,6 +1217,132 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 		}
 		if _, _, _, err := dh.readAndStatEntry("dangling-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected symlink refusal from readAndStatEntry for dangling-link, got %v", err)
+		}
+	}
+}
+
+type hookWriter struct {
+	buf     bytes.Buffer
+	trigger string
+	fired   bool
+	onMatch func()
+}
+
+func (w *hookWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if !w.fired && strings.Contains(w.buf.String(), w.trigger) {
+		w.fired = true
+		if w.onMatch != nil {
+			w.onMatch()
+		}
+	}
+	return n, err
+}
+
+func TestCLIBackupDeletedOrModifiedBeforeTargetWriteAborts(t *testing.T) {
+	originalTarget := "A=keep\nOLD_KEY=must-not-be-pruned\n"
+
+	// Case 1: backup deleted right after "backup written" before target replacement.
+	dir1 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt1 := filepath.Join(dir1, ".env")
+	bak1 := tgt1 + ".bak"
+	if err := os.WriteFile(tgt1, []byte(originalTarget), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errBuf1 bytes.Buffer
+	out1 := &hookWriter{
+		trigger: "backup written",
+		onMatch: func() {
+			_ = os.Remove(bak1)
+		},
+	}
+	code := Run([]string{"sync", "--dir", dir1, "--backup", "--prune"}, IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: out1,
+		Stderr: &errBuf1,
+	})
+	if !out1.fired {
+		t.Fatalf("expected backup-written hook to fire (code=%d stdout=%q stderr=%q)", code, out1.buf.String(), errBuf1.String())
+	}
+	if code != ExitError || !strings.Contains(errBuf1.String(), "backup") || !strings.Contains(errBuf1.String(), "removed") {
+		t.Fatalf("expected abort when published backup is deleted, got code=%d stderr=%q", code, errBuf1.String())
+	}
+	got1, _ := os.ReadFile(tgt1)
+	if string(got1) != originalTarget {
+		t.Fatalf("target was pruned despite published backup deletion: %q", string(got1))
+	}
+
+	// Case 2: backup modified right after "backup written" before target replacement.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt2 := filepath.Join(dir2, ".env")
+	bak2 := tgt2 + ".bak"
+	if err := os.WriteFile(tgt2, []byte(originalTarget), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var errBuf2 bytes.Buffer
+	out2 := &hookWriter{
+		trigger: "backup written",
+		onMatch: func() {
+			_ = os.WriteFile(bak2, []byte("TAMPERED=1\n"), 0o600)
+		},
+	}
+	code = Run([]string{"sync", "--dir", dir2, "--backup", "--prune"}, IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: out2,
+		Stderr: &errBuf2,
+	})
+	if !out2.fired {
+		t.Fatalf("expected backup-written hook to fire (code=%d stdout=%q stderr=%q)", code, out2.buf.String(), errBuf2.String())
+	}
+	if code != ExitError || !strings.Contains(errBuf2.String(), "backup") {
+		t.Fatalf("expected abort when published backup is modified, got code=%d stderr=%q", code, errBuf2.String())
+	}
+	got2, _ := os.ReadFile(tgt2)
+	if string(got2) != originalTarget {
+		t.Fatalf("target was pruned despite published backup modification: %q", string(got2))
+	}
+
+	// Case 3 (Unix): published backup permissions widened right after "backup written".
+	if runtime.GOOS != "windows" {
+		dir3 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir3, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tgt3 := filepath.Join(dir3, ".env")
+		bak3 := tgt3 + ".bak"
+		if err := os.WriteFile(tgt3, []byte(originalTarget), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var errBuf3 bytes.Buffer
+		out3 := &hookWriter{
+			trigger: "backup written",
+			onMatch: func() {
+				_ = os.Chmod(bak3, 0o644)
+			},
+		}
+		code = Run([]string{"sync", "--dir", dir3, "--backup", "--prune"}, IO{
+			Stdin:  strings.NewReader(""),
+			Stdout: out3,
+			Stderr: &errBuf3,
+		})
+		if !out3.fired {
+			t.Fatalf("expected backup-written hook to fire (code=%d stdout=%q stderr=%q)", code, out3.buf.String(), errBuf3.String())
+		}
+		if code != ExitError || !strings.Contains(errBuf3.String(), "backup") || !strings.Contains(errBuf3.String(), "permissions changed") {
+			t.Fatalf("expected abort when published backup permissions change, got code=%d stderr=%q", code, errBuf3.String())
+		}
+		got3, _ := os.ReadFile(tgt3)
+		if string(got3) != originalTarget {
+			t.Fatalf("target was pruned despite published backup permission change: %q", string(got3))
 		}
 	}
 }

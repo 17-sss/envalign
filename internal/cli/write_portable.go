@@ -110,9 +110,10 @@ func (h *dirHandle) close() {
 	}
 }
 
-// createSyncedTemp creates a 0600 temporary file inside h.root, writes and syncs
-// content, and returns it open at 0600 so callers can keep permissions restricted
-// until post-sync verification succeeds.
+// createSyncedTemp creates a temporary file inside h.root (mode 0600 on Unix;
+// Windows inherits parent directory ACLs), writes and syncs content, and
+// returns it open so callers keep POSIX permissions restricted until
+// post-sync verification succeeds.
 func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, error) {
 	var name string
 	var tmp *os.File

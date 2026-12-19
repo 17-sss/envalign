@@ -110,6 +110,16 @@ func (s targetSnapshot) targetMode() os.FileMode {
 	return s.target.fileMode
 }
 
+func (s *targetSnapshot) recordPublishedBackup(raw string, info os.FileInfo) {
+	s.trackBackup = true
+	s.backup = entrySnapshot{
+		existed:  true,
+		raw:      raw,
+		fileInfo: info,
+		fileMode: info.Mode().Perm(),
+	}
+}
+
 func (s *targetSnapshot) close() {
 	if s != nil && s.dh != nil {
 		s.dh.close()
@@ -220,25 +230,25 @@ func verifyTargetAndBackupSnapshot(snap targetSnapshot) error {
 	return nil
 }
 
-func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error) (retErr error) {
+func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error) (publishedInfo os.FileInfo, retErr error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
 		var err error
 		dh, err = openDirHandle(dir)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer dh.close()
 	}
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return err
+		return nil, err
 	}
 
 	tmpBase, tmpFile, err := dh.createSyncedTemp(content)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	tmpOpen := true
 	tmpRemoved := false
@@ -255,17 +265,21 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	// Keep temp file at 0600 until verification passes.
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if mode != 0o600 {
 		if err := tmpFile.Chmod(mode); err != nil {
-			return fmt.Errorf("chmod temp file for %s: %w", path, err)
+			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
 		}
+	}
+	publishedInfo, err = tmpFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
-		return fmt.Errorf("close temp file for %s: %w", path, err)
+		return nil, fmt.Errorf("close temp file for %s: %w", path, err)
 	}
 	tmpOpen = false
 
@@ -273,11 +287,11 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	// directory without overwriting if another process created path concurrently.
 	if err := dh.linkTemp(tmpBase, targetBase); err == nil {
 		// Defer removes the temporary link name while leaving targetBase intact.
-		return nil
+		return publishedInfo, nil
 	} else if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+		return nil, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 	} else if !isHardLinkUnsupported(err) {
-		return fmt.Errorf("publish %s: %w", path, err)
+		return nil, fmt.Errorf("publish %s: %w", path, err)
 	}
 
 	dh.removeTemp(tmpBase)
@@ -287,15 +301,15 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	// snapshot immediately before exclusive creation with O_CREATE|O_EXCL at 0600.
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	f, err := dh.openExclusiveFallback(targetBase)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+			return nil, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 		}
-		return fmt.Errorf("create %s: %w", path, err)
+		return nil, fmt.Errorf("create %s: %w", path, err)
 	}
 	failed := true
 	defer func() {
@@ -308,42 +322,46 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 		}
 	}()
 	if _, err := f.WriteString(content); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+		return nil, fmt.Errorf("write %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", path, err)
+		return nil, fmt.Errorf("sync %s: %w", path, err)
 	}
 	if mode != 0o600 {
 		if err := f.Chmod(mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", path, err)
+			return nil, fmt.Errorf("chmod %s: %w", path, err)
 		}
+	}
+	publishedInfo, err = f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
 	failed = false
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", path, err)
+		return nil, fmt.Errorf("close %s: %w", path, err)
 	}
-	return nil
+	return publishedInfo, nil
 }
 
-func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error) error {
+func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error) (os.FileInfo, error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
 		var err error
 		dh, err = openDirHandle(dir)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer dh.close()
 	}
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return err
+		return nil, err
 	}
 
 	tmpBase, tmpFile, err := dh.createSyncedTemp(content)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	tmpOpen := true
 	cleanup := true
@@ -358,31 +376,35 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 	}()
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return err
+		return nil, err
 	}
 	// Keep temp file at 0600 until snapshot verification succeeds so a concurrent
 	// permission tightening never sees a wider-permission temp file exposed.
 	if beforeReplace != nil {
 		if err := beforeReplace(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if mode != 0o600 {
 		if err := tmpFile.Chmod(mode); err != nil {
-			return fmt.Errorf("chmod temp file for %s: %w", path, err)
+			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
 		}
+	}
+	publishedInfo, err := tmpFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
-		return fmt.Errorf("close temp file for %s: %w", path, err)
+		return nil, fmt.Errorf("close temp file for %s: %w", path, err)
 	}
 	tmpOpen = false
 
 	if err := dh.renameTemp(tmpBase, targetBase); err != nil {
-		return fmt.Errorf("replace %s: %w", path, err)
+		return nil, fmt.Errorf("replace %s: %w", path, err)
 	}
 	cleanup = false
-	return nil
+	return publishedInfo, nil
 }
 
 func wrapCleanupErr(op string, err error) error {
