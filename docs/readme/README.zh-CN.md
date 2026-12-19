@@ -4,9 +4,9 @@
 
 Envalign 是一个 Go CLI 工具：当 `.env.example` 等模板文件更新时，在不丢失已有值、引号、多行内容和注释的前提下，安全同步并检查被 `.gitignore` 忽略的本地环境文件（如 `.env` 或 `.env.local`）。
 
-- **默认安全**: 保留本地已有的键和值（包括刻意留空的 `KEY=`）。模板中已移除的键默认不会被删除，而是保留在文件底部的 `# --- Extra / Deprecated (not in template) ---` 区域，除非显式传入 `--prune`。
+- **默认安全**: 保留本地已有的键和值（包括刻意留空的 `KEY=`）。模板中已移除的键以及本地专用注释和被注释的条目默认不会被删除，而是保留在文件底部的 `# --- Extra / Deprecated (not in template) ---` 区域，除非显式传入 `--prune`。遇到符号链接目标、无法识别的本地语法、路径/备份冲突或并发修改时会安全中止而非覆盖。
 - **无损解析**: 保留值中的 `=`、双引号/单引号/反引号多行值（如 PEM 密钥）、行内注释、模板中注释掉的可选键（`# REDIS_URL=...`）对应的本地启用值（原位保留），以及 CRLF/BOM。
-- **不回显密钥**: 摘要、`--dry-run`、`--diff` 和 `check` 输出绝不泄露已有本地密钥值，脱敏 diff 会将本地值替换为 `<preserved>` 或 `<redacted>`。
+- **不回显密钥**: 摘要、`--dry-run`、`--diff` 和 `check` 输出绝不泄露已有本地密钥值或本地专用注释，脱敏 diff 会将本地值替换为 `<preserved>` 或 `<redacted>` 并对非模板注释脱敏。
 - **支持 Monorepo**: 可通过 `.envalign.json` 配置多组模板/目标环境文件，一条命令完成全部同步或检查。
 
 ## 安装
@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | 配合 `check`/`--check`，存在模板外 extra 键时也返回失败（退出码 `1`） |
 | `--disallow-empty` | 配合 `check`/`--check`，已存在的模板键值为空（`KEY=`）时也返回失败（退出码 `1`） |
 | `--prune` | 删除模板中不再存在的键，而非保留在 Extra 区域 |
-| `-b, --backup` | 覆盖已有目标文件前先写入 `<target>.bak` |
+| `-b, --backup` | 覆盖已有目标文件前先以 `0600` 权限写入 `<target>.bak` |
 | `-i, --interactive` | 通过标准输入交互填写新增键的值 |
 | `-v, --version` | 输出内嵌 `VERSION` 版本号（同 `envalign version`） |
 
@@ -123,7 +123,7 @@ envalign --dry-run --diff
 envalign sync
 ```
 
-写入任何文件前都会先校验并解析全部目标，同时拒绝指向同一目标文件的重复配置。
+写入任何文件前都会先校验并解析全部目标，并拒绝目标、模板、备份与配置文件之间的任何路径冲突。
 
 ## Git 钩子与 CI 集成（`check`）
 
