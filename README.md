@@ -4,7 +4,7 @@
 
 Envalign is a Go CLI that synchronizes and checks gitignored local env files (such as `.env` or `.env.local`) against an updated template (such as `.env.example`, `.env.sample`, or `.env.template`) without losing existing values, quotes, multiline entries, or comments.
 
-- **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template—along with local-only comments and commented-out entries—are preserved under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`. Symlink targets, unrecognized local syntax, path/backup collisions, and concurrent file edits abort safely instead of overwriting data.
+- **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template—along with local-only comments and commented-out entries—are preserved under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`. Symlink or non-regular targets, unrecognized template/target syntax, path/backup collisions, and detected concurrent edits abort safely instead of overwriting data.
 - **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
 - **No secret echo**: Summary, `--dry-run`, `--diff`, and `check` output never print existing local secret values or local-only comments—masked diffs replace local values with `<preserved>` or `<redacted>` and redact non-template comments.
 - **Monorepo ready**: Configure multiple template/target pairs in `.envalign.json` and sync or check all of them in a single command.
@@ -89,7 +89,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `-c, --check` | Check sync status without modifying files (same as `envalign check`) |
 | `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
 | `--disallow-empty` | With `check`/`--check`, also fail (exit code `1`) when a present template key has an empty value |
-| `--prune` | Remove target-only keys instead of preserving them in the extra section |
+| `--prune` | Remove target-only keys and local-only comments/entries instead of preserving them in the extra section |
 | `-b, --backup` | Write `<target>.bak` (`0600` permissions) before overwriting an existing target |
 | `-i, --interactive` | Prompt on stdin for values of newly added keys |
 | `-v, --version` | Print embedded `VERSION` (same as `envalign version`) |

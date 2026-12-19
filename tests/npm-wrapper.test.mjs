@@ -149,7 +149,8 @@ test('release asset gate validates upload state, size, and SHA256SUMS hash integ
     /invalid size/u,
   );
 
-  const mockFetch = async (url) => {
+  const mockFetch = async (url, options = {}) => {
+    assert.equal(options.headers?.authorization, undefined, 'public release verification must not send auth headers');
     const name = url.slice(url.lastIndexOf('/') + 1);
     const bytes = files.get(name);
     if (!bytes) {
@@ -159,6 +160,29 @@ test('release asset gate validates upload state, size, and SHA256SUMS hash integ
   };
 
   await verifyReleaseAssetChecksums({release: completeRelease, version, fetchImpl: mockFetch});
+
+  // Public download failure must fail even if an authenticated API URL is present on the asset.
+  const privateOnlyRelease = {
+    ...completeRelease,
+    assets: completeRelease.assets.map((asset) => ({
+      ...asset,
+      url: `https://api.example.invalid/assets/${asset.name}`,
+    })),
+  };
+  await assert.rejects(
+    verifyReleaseAssetChecksums({
+      release: privateOnlyRelease,
+      version,
+      fetchImpl: async (url) => {
+        if (url.startsWith('https://api.example.invalid/')) {
+          const name = url.slice(url.lastIndexOf('/') + 1);
+          return {ok: true, status: 200, arrayBuffer: async () => files.get(name)};
+        }
+        return {ok: false, status: 404, statusText: 'Not Found'};
+      },
+    }),
+    /Failed to download public asset/u,
+  );
 
   // Corrupt one archive byte while preserving length: must fail SHA-256 verification.
   const firstArchive = archiveName(version, RELEASE_TARGETS[0]);

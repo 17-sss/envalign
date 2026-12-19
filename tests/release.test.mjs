@@ -420,7 +420,7 @@ test('real VERSION, package.json and workflows preserve release automation bound
   const check = readFileSync('.github/workflows/release-check.yml', 'utf8');
   assert.match(check, /contents: read/u);
   assert.doesNotMatch(check, /pull_request_target/u);
-  assert.match(check, /synchronize, labeled, unlabeled, reopened/u);
+  assert.match(check, /opened, synchronize, labeled, unlabeled, reopened/u);
 
   const labels = readFileSync('.github/workflows/release-labels.yml', 'utf8');
   assert.match(labels, /issues: write/u);

@@ -49,43 +49,32 @@ export function assertReleaseAssetsComplete(release, version) {
   return expected;
 }
 
-async function fetchReleaseAsset(asset, version, fetchImpl, authToken) {
-  const headers = {'user-agent': `envalign-release-verify/${version}`};
-  if (asset.browser_download_url) {
-    const response = await fetchImpl(asset.browser_download_url, {redirect: 'follow', headers});
-    if (response.ok) {
-      return Buffer.from(await response.arrayBuffer());
-    }
-    if (!authToken || !asset.url) {
-      throw new Error(`Failed to download ${asset.name} from ${asset.browser_download_url}: HTTP ${response.status} ${response.statusText}`);
-    }
+async function fetchPublicReleaseAsset(asset, version, fetchImpl) {
+  if (!asset.browser_download_url) {
+    throw new Error(`GitHub Release asset ${asset.name} has no public browser_download_url`);
   }
-  if (asset.url) {
-    const apiHeaders = {
-      ...headers,
-      accept: 'application/octet-stream',
-      ...(authToken ? {authorization: `Bearer ${authToken}`} : {}),
-    };
-    const response = await fetchImpl(asset.url, {redirect: 'follow', headers: apiHeaders});
-    if (!response.ok) {
-      throw new Error(`Failed to download ${asset.name} via API: HTTP ${response.status} ${response.statusText}`);
-    }
-    return Buffer.from(await response.arrayBuffer());
+  const response = await fetchImpl(asset.browser_download_url, {
+    redirect: 'follow',
+    headers: {'user-agent': `envalign-release-verify/${version}`},
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to download public asset ${asset.name} from ${asset.browser_download_url}: HTTP ${response.status} ${response.statusText}`,
+    );
   }
-  throw new Error(`GitHub Release asset ${asset.name} has no download URL`);
+  return Buffer.from(await response.arrayBuffer());
 }
 
 export async function verifyReleaseAssetChecksums({
   release,
   version,
   fetchImpl = fetch,
-  authToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '',
 }) {
   const expected = assertReleaseAssetsComplete(release, version);
   const byName = new Map((release.assets ?? []).map((asset) => [asset.name, asset]));
 
   const checksumsAsset = byName.get('SHA256SUMS');
-  const checksumsBuf = await fetchReleaseAsset(checksumsAsset, version, fetchImpl, authToken);
+  const checksumsBuf = await fetchPublicReleaseAsset(checksumsAsset, version, fetchImpl);
   if (checksumsBuf.length !== checksumsAsset.size) {
     throw new Error(`SHA256SUMS size mismatch: expected ${checksumsAsset.size} bytes, got ${checksumsBuf.length}`);
   }
@@ -98,7 +87,7 @@ export async function verifyReleaseAssetChecksums({
       throw new Error(`SHA256SUMS is missing checksum entry for ${filename}`);
     }
     const asset = byName.get(filename);
-    const bytes = await fetchReleaseAsset(asset, version, fetchImpl, authToken);
+    const bytes = await fetchPublicReleaseAsset(asset, version, fetchImpl);
     if (bytes.length !== asset.size) {
       throw new Error(`Asset ${filename} size mismatch: expected ${asset.size} bytes, got ${bytes.length}`);
     }
@@ -120,7 +109,7 @@ export async function main(args = process.argv.slice(2)) {
   client.verifyRepository();
   const release = await client.getReleaseByTag(rawTag);
   const verified = await verifyReleaseAssetChecksums({release, version});
-  console.log(`Verified ${verified.length} GitHub Release assets and SHA256SUMS hashes for ${rawTag}.`);
+  console.log(`Verified ${verified.length} public GitHub Release assets and SHA256SUMS hashes for ${rawTag}.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
