@@ -7,7 +7,7 @@ import {join, resolve} from 'node:path';
 import {test} from 'node:test';
 import {buildReleaseAssets} from '../scripts/build-release-assets.mjs';
 import {
-  RELEASE_TARGETS, archiveName, binaryName, expectedReleaseAssetNames,
+  RELEASE_TARGETS, archiveName, binaryName, ensureBinary, expectedReleaseAssetNames,
   parseChecksums, resolvePlatformTarget, sha256Hex, verifyChecksum,
 } from '../scripts/npm-runtime.mjs';
 import {assertReleaseAssetsComplete, verifyReleaseAssetChecksums} from '../scripts/verify-release-assets.mjs';
@@ -100,6 +100,15 @@ test('platform mapping, archive names and checksum verification', () => {
     /SHA-256 checksum mismatch/u,
   );
   assert.throws(() => parseChecksums('invalid line'), /Malformed SHA256SUMS/u);
+});
+
+test('ENVALIGN_BINARY_PATH resolves bare relative filename to an absolute path', async () => {
+  const resolved = await ensureBinary({
+    version: '0.4.0',
+    pkgRoot: repositoryRoot,
+    env: isolatedEnv({ENVALIGN_BINARY_PATH: 'package.json'}),
+  });
+  assert.equal(resolved, resolve('package.json'));
 });
 
 test('release asset gate validates upload state, size, and SHA256SUMS hash integrity', async () => {

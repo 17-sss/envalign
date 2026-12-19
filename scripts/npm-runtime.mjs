@@ -5,7 +5,7 @@ import {
   mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import {homedir} from 'node:os';
-import {dirname, join} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 
 export const GITHUB_REPOSITORY = '17-sss/envalign';
 
@@ -252,10 +252,11 @@ export async function ensureBinary({
 }) {
   const overridePath = env.ENVALIGN_BINARY_PATH?.trim();
   if (overridePath) {
-    if (!isRegularFile(overridePath)) {
+    const resolvedOverride = resolve(overridePath);
+    if (!isRegularFile(resolvedOverride)) {
       throw new Error(`ENVALIGN_BINARY_PATH does not point to an existing file: ${overridePath}`);
     }
-    return overridePath;
+    return resolvedOverride;
   }
 
   const target = resolvePlatformTarget(platform, arch);
