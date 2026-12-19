@@ -1,6 +1,8 @@
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
+import {isDeepStrictEqual} from 'node:util';
 
 export const VERSION_PATH = 'VERSION';
+export const PACKAGE_JSON_PATH = 'package.json';
 export const RELEASE_LABELS = ['release:major', 'release:minor', 'release:patch', 'release:none'];
 
 const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -83,12 +85,50 @@ export function parseVersionFile(raw) {
   return normalized;
 }
 
-export function loadReleaseState(read = (path) => readFileSync(path, 'utf8')) {
+export function parsePackageJson(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('package.json content must be a string');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error('package.json is not valid JSON', {cause: error});
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('package.json root must be a JSON object');
+  }
+  parseVersion(parsed.version);
+  return parsed;
+}
+
+export function updatePackageJsonVersion(raw, nextVersion) {
+  parseVersion(nextVersion);
+  const parsed = parsePackageJson(raw);
+  parsed.version = nextVersion;
+  return `${JSON.stringify(parsed, null, 2)}\n`;
+}
+
+function defaultReadOptional(path) {
+  if (path === VERSION_PATH) {
+    return readFileSync(path, 'utf8');
+  }
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+}
+
+export function loadReleaseState(read = defaultReadOptional) {
   const version = parseVersionFile(read(VERSION_PATH));
-  return {version};
+  const rawPackage = read(PACKAGE_JSON_PATH);
+  const packageVersion = rawPackage == null ? null : parsePackageJson(rawPackage).version;
+  return {version, packageVersion};
 }
 
 export function assertPullRequestVersions({base, current, decision}) {
+  if (current.packageVersion !== null && current.packageVersion !== current.version) {
+    throw new Error(
+      `package.json version (${current.packageVersion}) must match VERSION (${current.version})`,
+    );
+  }
   if (!base) {
     if (decision !== 'none') {
       throw new Error('Initial VERSION registration requires release:none');
@@ -97,6 +137,9 @@ export function assertPullRequestVersions({base, current, decision}) {
   }
   if (base.version !== current.version) {
     throw new Error('Do not edit VERSION in a PR; merge automation owns version changes');
+  }
+  if (base.packageVersion !== null && current.packageVersion !== base.packageVersion) {
+    throw new Error('Do not edit package.json version in a PR; merge automation owns version changes');
   }
 }
 
@@ -114,9 +157,11 @@ export function releaseSubject(number) {
 }
 
 export function assertVersionCommit({before, after, changedPaths, readBefore, readAfter}) {
-  const paths = changedPaths.filter(Boolean);
-  if (paths.length !== 1 || paths[0] !== VERSION_PATH) {
-    throw new Error(`Version commit must change only ${VERSION_PATH}`);
+  const paths = changedPaths.filter(Boolean).sort();
+  const hasPackageJson = before.packageVersion !== null || after.packageVersion !== null;
+  const expectedPaths = (hasPackageJson ? [VERSION_PATH, PACKAGE_JSON_PATH] : [VERSION_PATH]).sort();
+  if (paths.length !== expectedPaths.length || paths.some((path, index) => path !== expectedPaths[index])) {
+    throw new Error(`Version commit must change only ${expectedPaths.join(' and ')}`);
   }
   if (!['major', 'minor', 'patch'].some((bump) => bumpVersion(before.version, bump) === after.version)) {
     throw new Error('Version commit must perform exactly one SemVer bump');
@@ -126,6 +171,21 @@ export function assertVersionCommit({before, after, changedPaths, readBefore, re
   }
   if (readAfter(VERSION_PATH) !== `${after.version}\n`) {
     throw new Error(`Version commit must write ${after.version} followed by a single newline`);
+  }
+  if (hasPackageJson) {
+    if (before.packageVersion !== before.version || after.packageVersion !== after.version) {
+      throw new Error('package.json version must stay synchronized with VERSION');
+    }
+    const pkgBeforeRaw = readBefore(PACKAGE_JSON_PATH);
+    const pkgAfterRaw = readAfter(PACKAGE_JSON_PATH);
+    if (!pkgAfterRaw.endsWith('\n')) {
+      throw new Error('Version commit must end package.json with a trailing newline');
+    }
+    const pkgBefore = parsePackageJson(pkgBeforeRaw);
+    const pkgAfter = parsePackageJson(pkgAfterRaw);
+    if (!isDeepStrictEqual({...pkgBefore, version: after.version}, pkgAfter)) {
+      throw new Error('Version commit must change only top-level version in package.json');
+    }
   }
 }
 

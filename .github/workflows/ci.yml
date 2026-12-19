@@ -33,11 +33,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Test release automation
-        run: node --test tests/release.test.mjs
       - name: Vet Go packages
         run: go vet ./...
       - name: Test Go packages
         run: go test -race ./...
       - name: Build CLI binary
         run: go build ./cmd/envalign
+      - name: Test release and npm automation
+        run: node --test tests/*.test.mjs
+      - name: Verify npm package tarball
+        run: node scripts/pack-check.mjs
