@@ -316,17 +316,18 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 				return verifyBeforeBackupWriteFast(p.snapshot)
 			}
 			var bakInfo os.FileInfo
+			var bakACL fileACL
 			var bakErr error
 			if !p.snapshot.backup.existed {
-				bakInfo, bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup, verifyBackupFast)
+				bakInfo, bakACL, bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup, verifyBackupFast)
 			} else {
-				bakInfo, bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, fileOwner{}, verifyBackup, verifyBackupFast)
+				bakInfo, bakACL, bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, fileOwner{}, fileACL{}, verifyBackup, verifyBackupFast)
 			}
 			if bakErr != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, bakErr)
 				return ExitError
 			}
-			p.snapshot.recordPublishedBackup(p.targetRaw, bakInfo)
+			p.snapshot.recordPublishedBackup(p.targetRaw, bakInfo, bakACL)
 			if err := verifyBeforeTargetWrite(p.snapshot); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
@@ -341,12 +342,12 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			return verifyBeforeTargetWriteFast(p.snapshot)
 		}
 		if !p.job.paths.TargetExists {
-			if _, err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget, verifyTargetFast); err != nil {
+			if _, _, err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget, verifyTargetFast); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 		} else {
-			if _, err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, p.snapshot.targetOwner(), verifyTarget, verifyTargetFast); err != nil {
+			if _, _, err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, p.snapshot.targetOwner(), p.snapshot.targetACL(), verifyTarget, verifyTargetFast); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}

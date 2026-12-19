@@ -22,6 +22,7 @@ type entrySnapshot struct {
 	raw      string
 	fileInfo os.FileInfo
 	fileMode os.FileMode
+	fileACL  fileACL
 }
 
 type targetSnapshot struct {
@@ -57,7 +58,7 @@ func openTargetSnapshot(path string, expectedExists bool, trackBackup bool) (tar
 	}
 
 	targetBase := filepath.Base(path)
-	raw, info, existed, err := dh.readAndStatEntry(targetBase)
+	raw, info, acl, existed, err := dh.readAndStatEntry(targetBase)
 	if err != nil {
 		dh.close()
 		return targetSnapshot{}, fmt.Errorf("read target %s: %w", path, err)
@@ -76,6 +77,7 @@ func openTargetSnapshot(path string, expectedExists bool, trackBackup bool) (tar
 		raw:      raw,
 		fileInfo: info,
 		fileMode: 0o600,
+		fileACL:  acl,
 	}
 	if existed {
 		targetSnap.fileMode = info.Mode().Perm()
@@ -90,7 +92,7 @@ func openTargetSnapshot(path string, expectedExists bool, trackBackup bool) (tar
 
 	if trackBackup && existed {
 		backupBase := targetBase + ".bak"
-		bakRaw, bakInfo, bakExisted, err := dh.readAndStatEntry(backupBase)
+		bakRaw, bakInfo, bakACL, bakExisted, err := dh.readAndStatEntry(backupBase)
 		if err != nil {
 			dh.close()
 			return targetSnapshot{}, fmt.Errorf("inspect backup %s: %w", path+".bak", err)
@@ -100,6 +102,7 @@ func openTargetSnapshot(path string, expectedExists bool, trackBackup bool) (tar
 			raw:      bakRaw,
 			fileInfo: bakInfo,
 			fileMode: backupFileMode,
+			fileACL:  bakACL,
 		}
 		if bakExisted {
 			bakSnap.fileMode = bakInfo.Mode().Perm()
@@ -125,13 +128,21 @@ func (s targetSnapshot) targetOwner() fileOwner {
 	return extractFileOwner(s.target.fileInfo)
 }
 
-func (s *targetSnapshot) recordPublishedBackup(raw string, info os.FileInfo) {
+func (s targetSnapshot) targetACL() fileACL {
+	if !s.target.existed {
+		return fileACL{}
+	}
+	return s.target.fileACL
+}
+
+func (s *targetSnapshot) recordPublishedBackup(raw string, info os.FileInfo, acl fileACL) {
 	s.trackBackup = true
 	s.backup = entrySnapshot{
 		existed:  true,
 		raw:      raw,
 		fileInfo: info,
 		fileMode: info.Mode().Perm(),
+		fileACL:  acl,
 	}
 }
 
@@ -209,7 +220,7 @@ func verifyEntrySnapshot(dh *dirHandle, base, kind, fullPath string, entry entry
 		return fmt.Errorf("%s %s was created while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
 	}
 
-	raw, info, existed, err := dh.readAndStatEntry(base)
+	raw, info, acl, existed, err := dh.readAndStatEntry(base)
 	if err != nil {
 		return fmt.Errorf("verify %s %s before write: %w", kind, fullPath, err)
 	}
@@ -224,6 +235,9 @@ func verifyEntrySnapshot(dh *dirHandle, base, kind, fullPath string, entry entry
 	}
 	if info.Mode().Perm() != entry.fileMode {
 		return fmt.Errorf("%s %s permissions changed while envalign was running; aborting", kind, fullPath)
+	}
+	if !sameFileACL(entry.fileACL, acl) {
+		return fmt.Errorf("%s %s ACL changed while envalign was running; aborting", kind, fullPath)
 	}
 	if raw != entry.raw {
 		return fmt.Errorf("%s %s changed while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
@@ -280,7 +294,7 @@ func verifyBeforeTargetWrite(snap targetSnapshot) error {
 	return verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
 }
 
-func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo, readBytes int64) error {
+func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo, beforeACL fileACL, readBytes int64) error {
 	afterFD, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("%s stat failed after reading: %w", base, err)
@@ -296,6 +310,13 @@ func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo
 	}
 	if afterFD.Size() != readBytes || !afterFD.ModTime().Equal(before.ModTime()) {
 		return fmt.Errorf("%s changed while reading; aborting", base)
+	}
+	afterACL, err := readFDACL(f)
+	if err != nil {
+		return fmt.Errorf("%s ACL check failed after reading: %w", base, err)
+	}
+	if !sameFileACL(beforeACL, afterACL) {
+		return fmt.Errorf("%s ACL changed while reading; aborting", base)
 	}
 
 	afterEntry, err := dh.lstatEntry(base)
@@ -380,6 +401,13 @@ func verifyEntryMetadata(dh *dirHandle, base, kind, fullPath string, entry entry
 			return fmt.Errorf("%s %s changed while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
 		}
 	}
+	curACL, err := dh.readEntryACLIfSame(base, entry.fileInfo)
+	if err != nil {
+		return fmt.Errorf("verify %s %s ACL before write: %w", kind, fullPath, err)
+	}
+	if !sameFileACL(entry.fileACL, curACL) {
+		return fmt.Errorf("%s %s ACL changed while envalign was running; aborting", kind, fullPath)
+	}
 	return nil
 }
 
@@ -412,7 +440,7 @@ func verifyBeforeTargetWriteFast(snap targetSnapshot) error {
 	return verifyEntryMetadata(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
 }
 
-func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tmpInfo os.FileInfo, expectedContent string, targetPath string) error {
+func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tmpInfo os.FileInfo, tmpACL fileACL, expectedContent string, targetPath string) error {
 	expectedSize := int64(len(expectedContent))
 	curInfo, err := dh.lstatEntry(tmpBase)
 	if err != nil {
@@ -433,6 +461,13 @@ func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tm
 	if curInfo.Size() != expectedSize {
 		return fmt.Errorf("temporary file for %s was modified before publish; aborting", targetPath)
 	}
+	curACL, err := readFDACL(tmpFile)
+	if err != nil {
+		return fmt.Errorf("read temporary file ACL for %s before publish: %w", targetPath, err)
+	}
+	if !sameFileACL(tmpACL, curACL) {
+		return fmt.Errorf("temporary file for %s ACL changed before publish; aborting", targetPath)
+	}
 
 	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("seek temporary file for %s before publish: %w", targetPath, err)
@@ -446,8 +481,8 @@ func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tm
 	}
 
 	// Re-check both the open descriptor and directory entry after reading so a
-	// replacement, chmod, or edit during verification cannot slip through.
-	if err := verifyReadStable(dh, tmpBase, tmpFile, tmpInfo, expectedSize); err != nil {
+	// replacement, chmod, ACL change, or edit during verification cannot slip through.
+	if err := verifyReadStable(dh, tmpBase, tmpFile, tmpInfo, tmpACL, expectedSize); err != nil {
 		return fmt.Errorf("temporary file for %s: %w", targetPath, err)
 	}
 	return nil
@@ -473,8 +508,8 @@ func verifyTempLinkMatches(dh *dirHandle, tmpBase string, expected os.FileInfo, 
 	return nil
 }
 
-func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string, publishedInfo os.FileInfo) error {
-	raw, info, existed, err := dh.readAndStatEntry(base)
+func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string, publishedInfo os.FileInfo, publishedACL fileACL) error {
+	raw, info, acl, existed, err := dh.readAndStatEntry(base)
 	if err != nil {
 		return fmt.Errorf("post-publish verification failed for %s: %w", fullPath, err)
 	}
@@ -489,6 +524,9 @@ func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string,
 	}
 	if publishedInfo != nil && info.Mode().Perm() != publishedInfo.Mode().Perm() {
 		return fmt.Errorf("post-publish verification failed for %s: published permissions %#o do not match expected %#o", fullPath, info.Mode().Perm(), publishedInfo.Mode().Perm())
+	}
+	if !sameFileACL(publishedACL, acl) {
+		return fmt.Errorf("post-publish verification failed for %s: published POSIX ACL does not match expected ACL", fullPath)
 	}
 	if raw != expectedContent {
 		return fmt.Errorf("post-publish verification failed for %s: published content does not match written content", fullPath)
@@ -510,25 +548,25 @@ func removeTempIfSame(dh *dirHandle, tmpBase string, expected os.FileInfo) {
 	dh.removeTemp(tmpBase)
 }
 
-func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error, afterTempVerify func() error) (publishedInfo os.FileInfo, retErr error) {
+func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error, afterTempVerify func() error) (publishedInfo os.FileInfo, publishedACL fileACL, retErr error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
 		var err error
 		dh, err = openDirHandle(dir)
 		if err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 		defer dh.close()
 	}
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
 
-	tmpBase, tmpFile, tmpInfo, err := dh.createSyncedTemp(content)
+	tmpBase, tmpFile, tmpInfo, tmpACL, err := dh.createSyncedTemp(content)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("%s: %w", path, err)
 	}
 	tmpOpen := true
 	tmpRemoved := false
@@ -542,50 +580,52 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 		}
 	}()
 
-	// Keep temp file at 0600 until verification passes.
+	// Keep temp file at 0600 (with no inherited extended ACL) until verification passes.
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 	}
-	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, content, path); err != nil {
-		return nil, err
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, tmpACL, content, path); err != nil {
+		return nil, fileACL{}, err
 	}
 	if afterTempVerify != nil {
 		if err := afterTempVerify(); err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 	}
-	// Explicitly apply target mode even for 0600 so restrictive Unix umasks
-	// (e.g. 0777) cannot leave an unreadable published file.
-	if err := tmpFile.Chmod(mode); err != nil {
-		return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	// Strip any inherited extended ACL and explicitly apply target mode even for
+	// 0600 so restrictive Unix umasks (e.g. 0777) or parent default ACLs cannot
+	// leave unexpected permissions.
+	publishedACL, err = preserveTempModeAndACL(tmpFile, mode, fileACL{}, path)
+	if err != nil {
+		return nil, fileACL{}, err
 	}
 	publishedInfo, err = tmpFile.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	if err := verifyTempLinkMatches(dh, tmpBase, publishedInfo, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
-		return nil, fmt.Errorf("close temp file for %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("close temp file for %s: %w", path, err)
 	}
 	tmpOpen = false
 
 	// Link atomically publishes the complete synced temp file inside the anchored
 	// directory without overwriting if another process created path concurrently.
 	if err := dh.linkTemp(tmpBase, targetBase); err == nil {
-		if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
-			return nil, err
+		if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo, publishedACL); err != nil {
+			return nil, fileACL{}, err
 		}
 		// Defer removes the temporary link name while leaving targetBase intact.
-		return publishedInfo, nil
+		return publishedInfo, publishedACL, nil
 	} else if errors.Is(err, os.ErrExist) {
-		return nil, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+		return nil, fileACL{}, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 	} else if !isHardLinkUnsupported(err) {
-		return nil, fmt.Errorf("publish %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("publish %s: %w", path, err)
 	}
 
 	removeTempIfSame(dh, tmpBase, tmpInfo)
@@ -595,15 +635,15 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	// snapshot immediately before exclusive creation with O_CREATE|O_EXCL at 0600.
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 	}
 	f, err := dh.openExclusiveFallback(targetBase)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+			return nil, fileACL{}, fmt.Errorf("%s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 		}
-		return nil, fmt.Errorf("create %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("create %s: %w", path, err)
 	}
 	failed := true
 	defer func() {
@@ -615,48 +655,52 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 			)
 		}
 	}()
+	if err := stripExtendedACL(f, path); err != nil {
+		return nil, fileACL{}, err
+	}
 	if _, err := f.WriteString(content); err != nil {
-		return nil, fmt.Errorf("write %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("write %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
-		return nil, fmt.Errorf("sync %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("sync %s: %w", path, err)
 	}
-	if err := f.Chmod(mode); err != nil {
-		return nil, fmt.Errorf("chmod %s: %w", path, err)
+	publishedACL, err = preserveTempModeAndACL(f, mode, fileACL{}, path)
+	if err != nil {
+		return nil, fileACL{}, err
 	}
 	publishedInfo, err = f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("stat %s: %w", path, err)
 	}
 	failed = false
 	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("close %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("close %s: %w", path, err)
 	}
-	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
-		return nil, err
+	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo, publishedACL); err != nil {
+		return nil, fileACL{}, err
 	}
-	return publishedInfo, nil
+	return publishedInfo, publishedACL, nil
 }
 
-func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, wantOwner fileOwner, beforeReplace func() error, afterTempVerify func() error) (os.FileInfo, error) {
+func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, wantOwner fileOwner, wantACL fileACL, beforeReplace func() error, afterTempVerify func() error) (os.FileInfo, fileACL, error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
 		var err error
 		dh, err = openDirHandle(dir)
 		if err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 		defer dh.close()
 	}
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
 
-	tmpBase, tmpFile, tmpInfo, err := dh.createSyncedTemp(content)
+	tmpBase, tmpFile, tmpInfo, tmpACL, err := dh.createSyncedTemp(content)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("%s: %w", path, err)
 	}
 	tmpOpen := true
 	cleanup := true
@@ -671,55 +715,54 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 	}()
 
 	if err := ensureWritableEntry(dh, targetBase, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
-	// Keep temp file at 0600 until snapshot verification succeeds so a concurrent
-	// permission tightening never sees a wider-permission temp file exposed.
+	// Keep temp file at 0600 (with no inherited extended ACL) until snapshot
+	// verification succeeds so a concurrent permission tightening never sees a
+	// wider-permission temp file exposed.
 	if beforeReplace != nil {
 		if err := beforeReplace(); err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 	}
-	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, content, path); err != nil {
-		return nil, err
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, tmpACL, content, path); err != nil {
+		return nil, fileACL{}, err
 	}
 	if afterTempVerify != nil {
 		if err := afterTempVerify(); err != nil {
-			return nil, err
+			return nil, fileACL{}, err
 		}
 	}
-	// Restore existing target UID/GID while the temp file is still 0600,
-	// before applying broader permission bits such as group-read (e.g. 0640
-	// inside a setgid shared directory).
+	// Restore existing target UID/GID while the temp file is still 0600 with no
+	// extended ACL, before restoring POSIX access ACL and permission bits.
 	if err := preserveTempOwnership(tmpFile, wantOwner, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
-	// Explicitly apply target mode even for 0600 so restrictive Unix umasks
-	// cannot leave an unreadable published file.
-	if err := tmpFile.Chmod(mode); err != nil {
-		return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	publishedACL, err := preserveTempModeAndACL(tmpFile, mode, wantACL, path)
+	if err != nil {
+		return nil, fileACL{}, err
 	}
 	publishedInfo, err := tmpFile.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	if err := verifyTempLinkMatches(dh, tmpBase, publishedInfo, path); err != nil {
-		return nil, err
+		return nil, fileACL{}, err
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
-		return nil, fmt.Errorf("close temp file for %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("close temp file for %s: %w", path, err)
 	}
 	tmpOpen = false
 
 	if err := dh.renameTemp(tmpBase, targetBase); err != nil {
-		return nil, fmt.Errorf("replace %s: %w", path, err)
+		return nil, fileACL{}, fmt.Errorf("replace %s: %w", path, err)
 	}
 	cleanup = false
-	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
-		return nil, err
+	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo, publishedACL); err != nil {
+		return nil, fileACL{}, err
 	}
-	return publishedInfo, nil
+	return publishedInfo, publishedACL, nil
 }
 
 func wrapCleanupErr(op string, err error) error {

@@ -261,7 +261,7 @@ func TestWriteFileAtomicAbortsWhenOwnershipCannotBePreserved(t *testing.T) {
 
 	// Request an ownership (uid=0) that a non-root process cannot assign via fchown.
 	unassignable := fileOwner{known: true, uid: 0, gid: 0}
-	_, err = writeFileAtomic(snap.dh, tgtPath, "UPDATED=2\n", 0o640, unassignable, func() error {
+	_, _, err = writeFileAtomic(snap.dh, tgtPath, "UPDATED=2\n", 0o640, unassignable, snap.targetACL(), func() error {
 		return verifyTargetSnapshot(snap)
 	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "preserve ownership") {

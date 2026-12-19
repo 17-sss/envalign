@@ -100,8 +100,9 @@ func (h *dirHandle) lstatEntry(base string) (os.FileInfo, error) {
 }
 
 // readAndStatEntry opens base directly through h.fd without following symlinks,
-// returning the file's content and FileInfo from the exact same open descriptor.
-func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, error) {
+// returning the file's content, FileInfo, and POSIX ACL from the exact same
+// open descriptor, then re-verifying stability after reading.
+func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, fileACL, bool, error) {
 	var fd int
 	err := ignoringEINTR(func() error {
 		var openErr error
@@ -110,12 +111,12 @@ func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, er
 	})
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			return "", nil, false, nil
+			return "", nil, fileACL{}, false, nil
 		}
 		if errors.Is(err, syscall.ELOOP) {
-			return "", nil, false, fmt.Errorf("%s is a symlink; refusing to follow symlinks", base)
+			return "", nil, fileACL{}, false, fmt.Errorf("%s is a symlink; refusing to follow symlinks", base)
 		}
-		return "", nil, false, err
+		return "", nil, fileACL{}, false, err
 	}
 	f := os.NewFile(uintptr(fd), base)
 	defer func() {
@@ -124,25 +125,29 @@ func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, er
 
 	info, err := f.Stat()
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, fileACL{}, false, err
 	}
 	if info.IsDir() {
-		return "", nil, false, fmt.Errorf("%s is a directory", base)
+		return "", nil, fileACL{}, false, fmt.Errorf("%s is a directory", base)
 	}
 	if !info.Mode().IsRegular() {
-		return "", nil, false, fmt.Errorf("%s is not a regular file", base)
+		return "", nil, fileACL{}, false, fmt.Errorf("%s is not a regular file", base)
+	}
+	acl, err := readFDACL(f)
+	if err != nil {
+		return "", nil, fileACL{}, false, fmt.Errorf("read POSIX ACL for %s: %w", base, err)
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, fileACL{}, false, err
 	}
 	if readAfterContentHook != nil {
 		readAfterContentHook(base)
 	}
-	if err := verifyReadStable(h, base, f, info, int64(len(data))); err != nil {
-		return "", nil, false, err
+	if err := verifyReadStable(h, base, f, info, acl, int64(len(data))); err != nil {
+		return "", nil, fileACL{}, false, err
 	}
-	return string(data), info, true, nil
+	return string(data), info, acl, true, nil
 }
 
 func (h *dirHandle) close() {
@@ -152,18 +157,18 @@ func (h *dirHandle) close() {
 	}
 }
 
-// createSyncedTemp creates a 0600 temporary file inside h.fd, writes and syncs
-// content, and returns it open at 0600 along with its FileInfo so callers can
-// keep permissions restricted until verification succeeds and perform
-// identity-checked cleanup on any failure.
-func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileInfo, error) {
+// createSyncedTemp creates a 0600 temporary file inside h.fd (stripping any
+// inherited default POSIX ACL), writes and syncs content, and returns it open
+// at 0600 along with its FileInfo and ACL state so callers keep permissions
+// restricted until verification succeeds and perform identity-checked cleanup.
+func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileInfo, fileACL, error) {
 	var name string
 	var fd int
 	var openErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		var buf [8]byte
 		if _, err := rand.Read(buf[:]); err != nil {
-			return "", nil, nil, fmt.Errorf("generate temp filename: %w", err)
+			return "", nil, nil, fileACL{}, fmt.Errorf("generate temp filename: %w", err)
 		}
 		name = ".envalign-" + hex.EncodeToString(buf[:]) + ".tmp"
 		openErr = ignoringEINTR(func() error {
@@ -180,11 +185,11 @@ func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileI
 			break
 		}
 		if !errors.Is(openErr, syscall.EEXIST) {
-			return "", nil, nil, fmt.Errorf("create temp file %s: %w", name, openErr)
+			return "", nil, nil, fileACL{}, fmt.Errorf("create temp file %s: %w", name, openErr)
 		}
 	}
 	if openErr != nil {
-		return "", nil, nil, fmt.Errorf("create temp file: %w", openErr)
+		return "", nil, nil, fileACL{}, fmt.Errorf("create temp file: %w", openErr)
 	}
 
 	tmp := os.NewFile(uintptr(fd), name)
@@ -194,7 +199,7 @@ func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileI
 		// unlinking by name in case another process replaced it.
 		_ = tmp.Truncate(0)
 		_ = tmp.Close()
-		return "", nil, nil, fmt.Errorf("stat temp file: %w", err)
+		return "", nil, nil, fileACL{}, fmt.Errorf("stat temp file: %w", err)
 	}
 	cleanup := true
 	defer func() {
@@ -205,22 +210,33 @@ func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileI
 		}
 	}()
 
-	// Explicitly enforce 0600 even under restrictive process umasks (e.g. 0777).
+	// Strip any ACL inherited from a parent default ACL before writing secrets,
+	// and explicitly enforce 0600 even under restrictive process umasks.
+	if err := stripExtendedACL(tmp, name); err != nil {
+		return "", nil, nil, fileACL{}, err
+	}
 	if err := tmp.Chmod(0o600); err != nil {
-		return "", nil, nil, fmt.Errorf("chmod temp file: %w", err)
+		return "", nil, nil, fileACL{}, fmt.Errorf("chmod temp file: %w", err)
 	}
 	if _, err := tmp.WriteString(content); err != nil {
-		return "", nil, nil, fmt.Errorf("write temp file: %w", err)
+		return "", nil, nil, fileACL{}, fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", nil, nil, fmt.Errorf("sync temp file: %w", err)
+		return "", nil, nil, fileACL{}, fmt.Errorf("sync temp file: %w", err)
 	}
 	finalInfo, err := tmp.Stat()
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("stat synced temp file: %w", err)
+		return "", nil, nil, fileACL{}, fmt.Errorf("stat synced temp file: %w", err)
+	}
+	finalACL, err := readFDACL(tmp)
+	if err != nil {
+		return "", nil, nil, fileACL{}, fmt.Errorf("read temp file POSIX ACL: %w", err)
+	}
+	if finalACL.extended {
+		return "", nil, nil, fileACL{}, fmt.Errorf("unexpected extended POSIX ACL on temp file %s", name)
 	}
 	cleanup = false
-	return name, tmp, finalInfo, nil
+	return name, tmp, finalInfo, finalACL, nil
 }
 
 func (h *dirHandle) removeTemp(tmpBase string) {

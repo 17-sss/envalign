@@ -698,7 +698,7 @@ func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil, nil)
+	_, _, err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
 		t.Fatalf("expected atomic creation conflict error, got: %v", err)
 	}
@@ -720,7 +720,7 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	}
 	defer snap.close()
 
-	_, err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, snap.targetOwner(), func() error {
+	_, _, err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, snap.targetOwner(), snap.targetACL(), func() error {
 		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
 		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
 			t.Fatal(wErr)
@@ -928,7 +928,7 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	var renameErr, symlinkErr error
 	callbackRan := false
 	renamed := false
-	_, err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, fileOwner{}, func() error {
+	_, _, err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, fileOwner{}, fileACL{}, func() error {
 		callbackRan = true
 		renameErr = os.Rename(appDir, movedDir)
 		if renameErr == nil {
@@ -1043,7 +1043,7 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 	defer snap.close()
 
 	checkedTempPerm := false
-	_, err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), snap.targetOwner(), func() error {
+	_, _, err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), snap.targetOwner(), snap.targetACL(), func() error {
 		// Verify temp file stays strictly 0600 before snapshot verification completes.
 		entries, rErr := os.ReadDir(dir)
 		if rErr != nil {
@@ -1178,7 +1178,7 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 	if err != nil || !linfo.Mode().IsRegular() {
 		t.Fatalf("expected regular file from lstatEntry, got info=%v err=%v", linfo, err)
 	}
-	raw, finfo, existed, err := dh.readAndStatEntry("reg.env")
+	raw, finfo, _, existed, err := dh.readAndStatEntry("reg.env")
 	if err != nil || !existed || raw != "A=1\n" || !os.SameFile(linfo, finfo) {
 		t.Fatalf("readAndStatEntry mismatch: raw=%q existed=%v same=%v err=%v", raw, existed, os.SameFile(linfo, finfo), err)
 	}
@@ -1187,7 +1187,7 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 	if _, err := dh.lstatEntry("missing.env"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist for missing.env, got %v", err)
 	}
-	if _, _, existed, err := dh.readAndStatEntry("missing.env"); err != nil || existed {
+	if _, _, _, existed, err := dh.readAndStatEntry("missing.env"); err != nil || existed {
 		t.Fatalf("expected existed=false err=nil for missing.env, got existed=%v err=%v", existed, err)
 	}
 
@@ -1196,7 +1196,7 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 	if err != nil || !dinfo.IsDir() {
 		t.Fatalf("expected directory from lstatEntry, got info=%v err=%v", dinfo, err)
 	}
-	if _, _, _, err := dh.readAndStatEntry("subdir"); err == nil || !strings.Contains(err.Error(), "directory") {
+	if _, _, _, _, err := dh.readAndStatEntry("subdir"); err == nil || !strings.Contains(err.Error(), "directory") {
 		t.Fatalf("expected directory refusal from readAndStatEntry, got %v", err)
 	}
 
@@ -1206,7 +1206,7 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 		if err != nil || sinfo.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("expected symlink mode from lstatEntry for live-link, got info=%v err=%v", sinfo, err)
 		}
-		if _, _, _, err := dh.readAndStatEntry("live-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, _, _, _, err := dh.readAndStatEntry("live-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected symlink refusal from readAndStatEntry for live-link, got %v", err)
 		}
 	}
@@ -1215,7 +1215,7 @@ func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
 		if err != nil || sinfo.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("expected symlink mode from lstatEntry for dangling-link, got info=%v err=%v", sinfo, err)
 		}
-		if _, _, _, err := dh.readAndStatEntry("dangling-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, _, _, _, err := dh.readAndStatEntry("dangling-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected symlink refusal from readAndStatEntry for dangling-link, got %v", err)
 		}
 	}
@@ -1462,7 +1462,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		defer snap1.close()
 
 		var replacedTmp1 string
-		_, err = writeFileAtomic(snap1.dh, tgt1, "UPDATED=2\n", 0o600, snap1.targetOwner(), func() error {
+		_, _, err = writeFileAtomic(snap1.dh, tgt1, "UPDATED=2\n", 0o600, snap1.targetOwner(), snap1.targetACL(), func() error {
 			replacedTmp1 = findTemp(t, dir1)
 			decoy := filepath.Join(dir1, "decoy.tmp")
 			if wErr := os.WriteFile(decoy, []byte("OTHER=1\n"), 0o600); wErr != nil {
@@ -1498,7 +1498,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap2.close()
 
-		_, err = writeNewFileAtomic(snap2.dh, tgt2, "CREATED=1\n", 0o600, func() error {
+		_, _, err = writeNewFileAtomic(snap2.dh, tgt2, "CREATED=1\n", 0o600, func() error {
 			tmpPath := findTemp(t, dir2)
 			decoy := filepath.Join(dir2, "decoy.tmp")
 			if wErr := os.WriteFile(decoy, []byte("OTHER=1\n"), 0o600); wErr != nil {
@@ -1535,7 +1535,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap3.close()
 
-		_, err = writeFileAtomic(snap3.dh, tgt3, "UPDATED=2\n", 0o600, snap3.targetOwner(), func() error {
+		_, _, err = writeFileAtomic(snap3.dh, tgt3, "UPDATED=2\n", 0o600, snap3.targetOwner(), snap3.targetACL(), func() error {
 			tmpPath := findTemp(t, dir3)
 			if chErr := os.Chmod(tmpPath, 0o644); chErr != nil {
 				t.Fatal(chErr)
@@ -1570,14 +1570,14 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyPublishedEntry(dh4, ".env", tgt4, "EXPECTED=1\n", otherInfo); err == nil || !strings.Contains(err.Error(), "identity") {
+		if err := verifyPublishedEntry(dh4, ".env", tgt4, "EXPECTED=1\n", otherInfo, fileACL{}); err == nil || !strings.Contains(err.Error(), "identity") {
 			t.Fatalf("expected post-publish identity mismatch error, got: %v", err)
 		}
 		tgtInfo, err := dh4.lstatEntry(".env")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyPublishedEntry(dh4, ".env", tgt4, "DIFFERENT=2\n", tgtInfo); err == nil || !strings.Contains(err.Error(), "content") {
+		if err := verifyPublishedEntry(dh4, ".env", tgt4, "DIFFERENT=2\n", tgtInfo, fileACL{}); err == nil || !strings.Contains(err.Error(), "content") {
 			t.Fatalf("expected post-publish content mismatch error, got: %v", err)
 		}
 	})
@@ -1594,7 +1594,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap5.close()
 
-		_, err = writeFileAtomic(snap5.dh, tgt5, "UPDATED=2\n", 0o600, snap5.targetOwner(), func() error {
+		_, _, err = writeFileAtomic(snap5.dh, tgt5, "UPDATED=2\n", 0o600, snap5.targetOwner(), snap5.targetACL(), func() error {
 			tmpPath := findTemp(t, dir5)
 			f, oErr := os.OpenFile(tmpPath, os.O_WRONLY, 0)
 			if oErr != nil {
@@ -1628,7 +1628,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap6.close()
 
-		_, err = writeNewFileAtomic(snap6.dh, tgt6, "CREATED=1\n", 0o600, func() error {
+		_, _, err = writeNewFileAtomic(snap6.dh, tgt6, "CREATED=1\n", 0o600, func() error {
 			tmpPath := findTemp(t, dir6)
 			f, oErr := os.OpenFile(tmpPath, os.O_WRONLY, 0)
 			if oErr != nil {
