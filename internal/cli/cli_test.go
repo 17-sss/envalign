@@ -730,6 +730,69 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	}
 }
 
+func TestCLIRefusesBareCRAndDuplicateTemplateKeysAndMissingParentDir(t *testing.T) {
+	// 1. Bare CR in template or target returns ExitError (2).
+	dirCR := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirCR, ".env.example"), []byte("A=one\rBAD LINE\rB=two\r"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := runCLI([]string{"--dir", dirCR, "--dry-run"}, "")
+	if code != ExitError || !strings.Contains(errOut, "bare carriage return") {
+		t.Fatalf("expected bare CR error for template, got code=%d stderr=%q", code, errOut)
+	}
+
+	dirCRTarget := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirCRTarget, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirCRTarget, ".env"), []byte("A=secret\rB=2\r"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"check", "--dir", dirCRTarget}, "")
+	if code != ExitError || !strings.Contains(errOut, "bare carriage return") || strings.Contains(errOut, "secret") {
+		t.Fatalf("expected bare CR error without secret leak for target, got code=%d stderr=%q", code, errOut)
+	}
+
+	// 2. Duplicate active key in template returns ExitError (2) before writing target.
+	dirDup := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirDup, ".env.example"), []byte("A=one\nA=two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"sync", "--dir", dirDup}, "")
+	if code != ExitError || !strings.Contains(errOut, `duplicate active key "A"`) {
+		t.Fatalf("expected duplicate active template key error, got code=%d stderr=%q", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dirDup, ".env")); !os.IsNotExist(err) {
+		t.Fatal("target should not be created from duplicate-key template")
+	}
+
+	// 3. Missing parent dir on second multi-target prevents modifying first target.
+	dirMulti := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirMulti, ".env.example"), []byte("A=1\nNEW=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	firstTarget := filepath.Join(dirMulti, ".env")
+	if err := os.WriteFile(firstTarget, []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirMulti, ".envalign.json"), []byte(`{
+  "targets": [
+    {"template": ".env.example", "target": ".env"},
+    {"template": ".env.example", "target": "missing/.env"}
+  ]
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"sync", "--dir", dirMulti}, "")
+	if code != ExitError || !strings.Contains(errOut, "parent directory does not exist") {
+		t.Fatalf("expected missing parent directory error, got code=%d stderr=%q", code, errOut)
+	}
+	afterFirst, _ := os.ReadFile(firstTarget)
+	if string(afterFirst) != "A=keep\n" {
+		t.Fatalf("first target was modified despite second target missing parent dir: %q", string(afterFirst))
+	}
+}
+
 func TestCLIVersionAndHelp(t *testing.T) {
 	code, out, _ := runCLI([]string{"version"}, "")
 	if code != ExitOK || !strings.HasPrefix(out, "envalign v") {

@@ -135,6 +135,31 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 			content: `{"targets": [{"template": "a/.env.example", "target": "app.env", "backup": true}, {"template": "app.env.bak", "target": "b/.env"}]}`,
 			wantErr: "backup collides",
 		},
+		{
+			name:    "explicit empty target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": ""}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit whitespace target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": "   "}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit null target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": null}]}`,
+			wantErr: "not null",
+		},
+		{
+			name:    "explicit empty template path",
+			content: `{"targets": [{"template": ""}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit null dir path",
+			content: `{"targets": [{"dir": null}]}`,
+			wantErr: "not null",
+		},
 	}
 
 	writeFile(t, filepath.Join(root, "app.env.bak"), "X=1\n")

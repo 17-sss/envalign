@@ -245,6 +245,9 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 		info, err := os.Lstat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if err := ensureParentDirExists(p); err != nil {
+					return "", false, err
+				}
 				return p, false, nil
 			}
 			return "", false, fmt.Errorf("stat target %s: %w", p, err)
@@ -288,7 +291,11 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 
 	switch len(found) {
 	case 0:
-		return filepath.Join(dir, ".env"), false, nil
+		p := filepath.Join(dir, ".env")
+		if err := ensureParentDirExists(p); err != nil {
+			return "", false, err
+		}
+		return p, false, nil
 	case 1:
 		if found[0].isSymlink {
 			return "", false, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks (pass the resolved file path directly)", found[0].path)
@@ -307,6 +314,21 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 			strings.Join(names, ", "),
 		)
 	}
+}
+
+func ensureParentDirExists(targetPath string) error {
+	parent := filepath.Dir(targetPath)
+	info, err := os.Stat(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("target parent directory does not exist: %s (for target %s)", parent, targetPath)
+		}
+		return fmt.Errorf("stat target parent directory %s: %w", parent, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("target parent path is not a directory: %s (for target %s)", parent, targetPath)
+	}
+	return nil
 }
 
 func joinIfRelative(dir, path string) string {

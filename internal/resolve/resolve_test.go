@@ -185,3 +185,16 @@ func TestCheckPathConflictsRejectsCrossTargetAndBackupCollisions(t *testing.T) {
 		t.Fatalf("expected cross-target template collision error, got: %v", err)
 	}
 }
+
+func TestResolveRejectsMissingTargetParentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	touch(t, dir, ".env.example")
+
+	if _, err := Resolve(Options{
+		Dir:      dir,
+		Template: ".env.example",
+		Target:   "missing/.env",
+	}); err == nil || !strings.Contains(err.Error(), "parent directory does not exist") {
+		t.Fatalf("expected missing parent directory error, got: %v", err)
+	}
+}

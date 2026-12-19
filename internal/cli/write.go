@@ -36,6 +36,14 @@ func verifyTargetSnapshot(path string, existed bool, expectedRaw string) error {
 			if existed {
 				return fmt.Errorf("target %s was removed while envalign was running; aborting", path)
 			}
+			parent := filepath.Dir(path)
+			parentInfo, pErr := os.Stat(parent)
+			if pErr != nil {
+				return fmt.Errorf("target parent directory %s is no longer accessible: %w", parent, pErr)
+			}
+			if !parentInfo.IsDir() {
+				return fmt.Errorf("target parent path %s is not a directory", parent)
+			}
 			return nil
 		}
 		return fmt.Errorf("stat target %s before write: %w", path, err)
@@ -83,17 +91,23 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
 		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 	}
 
-	// Fallback for filesystems that do not support hard links: use O_CREATE|O_EXCL.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	// Fallback for filesystems that do not support hard links: use O_CREATE|O_EXCL
+	// with restrictive 0600 permissions while writing, and verify file identity
+	// before removing on error so a concurrent replacement is never deleted.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 		}
 		return fmt.Errorf("create %s: %w", path, err)
 	}
+	createdInfo, statErr := f.Stat()
 	cleanup := true
 	defer func() {
-		if cleanup {
+		if !cleanup || statErr != nil {
+			return
+		}
+		if curInfo, curErr := os.Lstat(path); curErr == nil && os.SameFile(createdInfo, curInfo) {
 			_ = os.Remove(path)
 		}
 	}()
@@ -104,6 +118,12 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	if mode != 0o600 {
+		if err := f.Chmod(mode); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", path, err)

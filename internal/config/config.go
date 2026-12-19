@@ -26,16 +26,40 @@ type File struct {
 	Targets       []Target `json:"targets"`
 }
 
+// OptionalPath distinguishes an omitted JSON path field from an explicitly empty or null one.
+type OptionalPath struct {
+	set   bool
+	value string
+}
+
+// UnmarshalJSON rejects null, empty, and whitespace-only path values.
+func (p *OptionalPath) UnmarshalJSON(data []byte) error {
+	p.set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("path must be a non-empty string, not null")
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s) == "" {
+		return errors.New("path must not be empty")
+	}
+	p.value = s
+	return nil
+}
+
 // Target configures a single template-to-target env pair inside .envalign.json.
 type Target struct {
-	Name          string `json:"name,omitempty"`
-	Dir           string `json:"dir,omitempty"`
-	Template      string `json:"template,omitempty"`
-	Target        string `json:"target,omitempty"`
-	Strict        *bool  `json:"strict,omitempty"`
-	DisallowEmpty *bool  `json:"disallowEmpty,omitempty"`
-	Prune         *bool  `json:"prune,omitempty"`
-	Backup        *bool  `json:"backup,omitempty"`
+	Name          string       `json:"name,omitempty"`
+	Dir           OptionalPath `json:"dir,omitempty"`
+	Template      OptionalPath `json:"template,omitempty"`
+	Target        OptionalPath `json:"target,omitempty"`
+	Strict        *bool        `json:"strict,omitempty"`
+	DisallowEmpty *bool        `json:"disallowEmpty,omitempty"`
+	Prune         *bool        `json:"prune,omitempty"`
+	Backup        *bool        `json:"backup,omitempty"`
 }
 
 // ResolvedTarget holds resolved paths and merged default options for one config entry.
@@ -135,14 +159,14 @@ func Load(configPath string) (*Loaded, error) {
 		}
 
 		entryDir := configDir
-		if entry.Dir != "" {
-			entryDir = joinIfRelative(configDir, entry.Dir)
+		if entry.Dir.set {
+			entryDir = joinIfRelative(configDir, entry.Dir.value)
 		}
 
 		paths, err := resolve.Resolve(resolve.Options{
 			Dir:      entryDir,
-			Template: entry.Template,
-			Target:   entry.Target,
+			Template: entry.Template.value,
+			Target:   entry.Target.value,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)

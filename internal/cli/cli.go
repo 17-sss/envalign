@@ -131,6 +131,16 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			)
 			return ExitError
 		}
+		if dups := templateDoc.DuplicateKeys(); len(dups) > 0 {
+			fmt.Fprintf(
+				streams.Stderr,
+				"envalign: template %s contains duplicate active key %q on line %d; remove or comment out duplicates before syncing\n",
+				job.paths.Template,
+				dups[0].Key,
+				dups[0].Line,
+			)
+			return ExitError
+		}
 
 		var targetRaw string
 		var targetDoc *dotenv.Document
