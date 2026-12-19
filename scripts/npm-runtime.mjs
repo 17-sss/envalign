@@ -254,8 +254,8 @@ export async function ensureBinary({
   arch = process.arch,
   fetchImpl = fetch,
 }) {
-  const overridePath = env.ENVALIGN_BINARY_PATH?.trim();
-  if (overridePath) {
+  const overridePath = env.ENVALIGN_BINARY_PATH;
+  if (typeof overridePath === 'string' && overridePath.trim() !== '') {
     let stat;
     try {
       stat = lstatSync(overridePath);

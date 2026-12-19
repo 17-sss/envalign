@@ -137,6 +137,18 @@ test('ENVALIGN_BINARY_PATH validates the raw filesystem path before canonicalizi
     /ENVALIGN_BINARY_PATH/u,
   );
 
+  // Leading or trailing whitespace must not be stripped into a different existing file.
+  for (const spaced of ['./bin/envalign.js ', ' ./bin/envalign.js']) {
+    await assert.rejects(
+      ensureBinary({
+        version: '0.4.0',
+        pkgRoot: repositoryRoot,
+        env: isolatedEnv({ENVALIGN_BINARY_PATH: spaced}),
+      }),
+      /ENVALIGN_BINARY_PATH/u,
+    );
+  }
+
   // Symlinked parent with ".." must follow kernel semantics to the real target file,
   // while a final symlink to a binary must still be rejected.
   const root = mkdtempSync(join(tmpdir(), 'envalign-bin-override-'));
