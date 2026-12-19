@@ -185,3 +185,60 @@ func TestSyncPreservesTargetCRLF(t *testing.T) {
 		t.Fatalf("expected CRLF preservation, got %q", res.Output)
 	}
 }
+
+func TestSyncTracksEmptyValuesAndCheckOptions(t *testing.T) {
+	templateDoc := mustParse(t, strings.Join([]string{
+		"REQUIRED_EMPTY=",
+		"REQUIRED_QUOTED_EMPTY=default",
+		"REQUIRED_SPACE=default",
+		"REQUIRED_OK=default",
+		"MISSING_EMPTY=",
+		"# OPTIONAL_UNCOMMENTED_EMPTY=opt",
+		"# OPTIONAL_STILL_COMMENTED=",
+		"",
+	}, "\n"))
+
+	targetDoc := mustParse(t, strings.Join([]string{
+		"REQUIRED_EMPTY=",
+		"REQUIRED_QUOTED_EMPTY=\"\"",
+		"REQUIRED_SPACE=\" \"",
+		"REQUIRED_OK=live-value",
+		"OPTIONAL_UNCOMMENTED_EMPTY=''",
+		"EXTRA_EMPTY=",
+		"",
+	}, "\n"))
+
+	res := Sync(templateDoc, targetDoc, Options{})
+
+	// Only present template keys (active or uncommented optional) with empty Value are reported.
+	// MISSING_EMPTY is reported in Added (missing), REQUIRED_SPACE is non-empty (" "),
+	// EXTRA_EMPTY is not in template.
+	wantEmpty := []string{"REQUIRED_EMPTY", "REQUIRED_QUOTED_EMPTY", "OPTIONAL_UNCOMMENTED_EMPTY"}
+	if len(res.Empty) != len(wantEmpty) {
+		t.Fatalf("Empty=%+v, want %v", res.Empty, wantEmpty)
+	}
+	for i, key := range wantEmpty {
+		if res.Empty[i].Key != key {
+			t.Fatalf("Empty[%d]=%q, want %q", i, res.Empty[i].Key, key)
+		}
+	}
+	if !res.Empty[2].Uncommented {
+		t.Fatalf("expected OPTIONAL_UNCOMMENTED_EMPTY to have Uncommented=true: %+v", res.Empty[2])
+	}
+
+	// Satisfies checks with all required keys present.
+	fullTarget := mustParse(t, "REQUIRED_EMPTY=\nREQUIRED_QUOTED_EMPTY=\"\"\nREQUIRED_SPACE=\" \"\nREQUIRED_OK=ok\nMISSING_EMPTY=set\nOPTIONAL_UNCOMMENTED_EMPTY=\n")
+	fullRes := Sync(templateDoc, fullTarget, Options{})
+	if !fullRes.Satisfies(CheckOptions{}) {
+		t.Fatal("expected Satisfies({}) to pass when empty values are allowed")
+	}
+	if fullRes.Satisfies(CheckOptions{DisallowEmpty: true}) {
+		t.Fatal("expected Satisfies({DisallowEmpty: true}) to fail when empty values exist")
+	}
+	if got := fullRes.FormatCheckSummaryLine(CheckOptions{DisallowEmpty: true}); !strings.Contains(got, "empty=3") {
+		t.Fatalf("expected empty=3 in check summary, got %q", got)
+	}
+	if got := fullRes.FormatSummaryLine(); strings.Contains(got, "empty=") {
+		t.Fatalf("did not expect empty= in default summary line, got %q", got)
+	}
+}
