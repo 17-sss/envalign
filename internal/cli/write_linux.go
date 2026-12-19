@@ -136,6 +136,12 @@ func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, er
 	if err != nil {
 		return "", nil, false, err
 	}
+	if readAfterContentHook != nil {
+		readAfterContentHook(base)
+	}
+	if err := verifyReadStable(h, base, f, info, int64(len(data))); err != nil {
+		return "", nil, false, err
+	}
 	return string(data), info, true, nil
 }
 
@@ -147,16 +153,17 @@ func (h *dirHandle) close() {
 }
 
 // createSyncedTemp creates a 0600 temporary file inside h.fd, writes and syncs
-// content, and returns it open at 0600 so callers can keep permissions restricted
-// until post-sync verification succeeds.
-func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, error) {
+// content, and returns it open at 0600 along with its FileInfo so callers can
+// keep permissions restricted until verification succeeds and perform
+// identity-checked cleanup on any failure.
+func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, os.FileInfo, error) {
 	var name string
 	var fd int
 	var openErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		var buf [8]byte
 		if _, err := rand.Read(buf[:]); err != nil {
-			return "", nil, fmt.Errorf("generate temp filename: %w", err)
+			return "", nil, nil, fmt.Errorf("generate temp filename: %w", err)
 		}
 		name = ".envalign-" + hex.EncodeToString(buf[:]) + ".tmp"
 		openErr = ignoringEINTR(func() error {
@@ -173,31 +180,47 @@ func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, error) {
 			break
 		}
 		if !errors.Is(openErr, syscall.EEXIST) {
-			return "", nil, fmt.Errorf("create temp file %s: %w", name, openErr)
+			return "", nil, nil, fmt.Errorf("create temp file %s: %w", name, openErr)
 		}
 	}
 	if openErr != nil {
-		return "", nil, fmt.Errorf("create temp file: %w", openErr)
+		return "", nil, nil, fmt.Errorf("create temp file: %w", openErr)
 	}
 
 	tmp := os.NewFile(uintptr(fd), name)
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		// Identity could not be established; truncate and close our FD without
+		// unlinking by name in case another process replaced it.
+		_ = tmp.Truncate(0)
+		_ = tmp.Close()
+		return "", nil, nil, fmt.Errorf("stat temp file: %w", err)
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = tmp.Truncate(0)
 			_ = tmp.Close()
-			_ = syscall.Unlinkat(h.fd, name)
+			removeTempIfSame(h, name, tmpInfo)
 		}
 	}()
 
+	// Explicitly enforce 0600 even under restrictive process umasks (e.g. 0777).
+	if err := tmp.Chmod(0o600); err != nil {
+		return "", nil, nil, fmt.Errorf("chmod temp file: %w", err)
+	}
 	if _, err := tmp.WriteString(content); err != nil {
-		return "", nil, fmt.Errorf("write temp file: %w", err)
+		return "", nil, nil, fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", nil, fmt.Errorf("sync temp file: %w", err)
+		return "", nil, nil, fmt.Errorf("sync temp file: %w", err)
+	}
+	finalInfo, err := tmp.Stat()
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("stat synced temp file: %w", err)
 	}
 	cleanup = false
-	return name, tmp, nil
+	return name, tmp, finalInfo, nil
 }
 
 func (h *dirHandle) removeTemp(tmpBase string) {

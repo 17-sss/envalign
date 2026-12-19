@@ -698,7 +698,7 @@ func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil)
+	_, err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
 		t.Fatalf("expected atomic creation conflict error, got: %v", err)
 	}
@@ -726,7 +726,7 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 			t.Fatal(wErr)
 		}
 		return verifyTargetSnapshot(snap)
-	})
+	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "changed while envalign was running") {
 		t.Fatalf("expected pre-rename snapshot abort, got: %v", err)
 	}
@@ -936,7 +936,7 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 			symlinkErr = os.Symlink(otherDir, appDir)
 		}
 		return verifyTargetSnapshot(snap)
-	})
+	}, nil)
 	if !callbackRan {
 		t.Fatalf("expected beforeReplace callback to run (err=%v)", err)
 	}
@@ -1066,7 +1066,7 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 			t.Fatal(chErr)
 		}
 		return verifyTargetSnapshot(snap)
-	})
+	}, nil)
 	if !checkedTempPerm {
 		t.Fatal("expected to observe temporary file during beforeReplace verification")
 	}
@@ -1475,7 +1475,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 				t.Fatal(rErr)
 			}
 			return verifyTargetSnapshot(snap1)
-		})
+		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "replaced") {
 			t.Fatalf("expected replaced temp file abort in writeFileAtomic, got: %v", err)
 		}
@@ -1511,7 +1511,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 				t.Fatal(rErr)
 			}
 			return verifyTargetSnapshot(snap2)
-		})
+		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "replaced") {
 			t.Fatalf("expected replaced temp file abort in writeNewFileAtomic, got: %v", err)
 		}
@@ -1541,7 +1541,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 				t.Fatal(chErr)
 			}
 			return verifyTargetSnapshot(snap3)
-		})
+		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "permissions changed") {
 			t.Fatalf("expected temp file permissions abort, got: %v", err)
 		}
@@ -1581,6 +1581,168 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 			t.Fatalf("expected post-publish content mismatch error, got: %v", err)
 		}
 	})
+
+	t.Run("equal_length_tamper_before_rename", func(t *testing.T) {
+		dir5 := t.TempDir()
+		tgt5 := filepath.Join(dir5, ".env")
+		if err := os.WriteFile(tgt5, []byte("ORIGINAL=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap5, err := openTargetSnapshot(tgt5, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap5.close()
+
+		_, err = writeFileAtomic(snap5.dh, tgt5, "UPDATED=2\n", 0o600, func() error {
+			tmpPath := findTemp(t, dir5)
+			f, oErr := os.OpenFile(tmpPath, os.O_WRONLY, 0)
+			if oErr != nil {
+				if isExpectedOpenDirRenameBlock(oErr) {
+					t.Skipf("Windows prevented opening active temp file: %v", oErr)
+				}
+				t.Fatal(oErr)
+			}
+			_, wErr := f.WriteAt([]byte("BAD_VAL=9\n"), 0)
+			cErr := f.Close()
+			if wErr != nil || cErr != nil {
+				t.Fatalf("in-place equal-length tamper failed: write=%v close=%v", wErr, cErr)
+			}
+			return verifyTargetSnapshot(snap5)
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "modified") {
+			t.Fatalf("expected equal-length temp tamper abort in writeFileAtomic, got: %v", err)
+		}
+		got5, _ := os.ReadFile(tgt5)
+		if string(got5) != "ORIGINAL=1\n" {
+			t.Fatalf("target was overwritten with tampered equal-length temp file: %q", string(got5))
+		}
+	})
+
+	t.Run("equal_length_tamper_before_link", func(t *testing.T) {
+		dir6 := t.TempDir()
+		tgt6 := filepath.Join(dir6, ".env")
+		snap6, err := openTargetSnapshot(tgt6, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap6.close()
+
+		_, err = writeNewFileAtomic(snap6.dh, tgt6, "CREATED=1\n", 0o600, func() error {
+			tmpPath := findTemp(t, dir6)
+			f, oErr := os.OpenFile(tmpPath, os.O_WRONLY, 0)
+			if oErr != nil {
+				if isExpectedOpenDirRenameBlock(oErr) {
+					t.Skipf("Windows prevented opening active temp file: %v", oErr)
+				}
+				t.Fatal(oErr)
+			}
+			_, wErr := f.WriteAt([]byte("BAD_VAL=9\n"), 0)
+			cErr := f.Close()
+			if wErr != nil || cErr != nil {
+				t.Fatalf("in-place equal-length tamper failed: write=%v close=%v", wErr, cErr)
+			}
+			return verifyTargetSnapshot(snap6)
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "modified") {
+			t.Fatalf("expected equal-length temp tamper abort in writeNewFileAtomic, got: %v", err)
+		}
+		if _, statErr := os.Lstat(tgt6); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("target should not exist after equal-length temp tamper abort: err=%v", statErr)
+		}
+	})
+}
+
+func TestReadAndStatEntryDetectsReplacementDuringRead(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tgt, []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an editor atomically replacing .env while the final snapshot
+	// verification read is in progress (after open+ReadAll, before publish).
+	t.Cleanup(func() { readAfterContentHook = nil })
+	readCount := 0
+	replaced := false
+	readAfterContentHook = func(base string) {
+		if base != ".env" {
+			return
+		}
+		readCount++
+		// 1st read = openTargetSnapshot, 2nd = upfront loop verify,
+		// 3rd = per-target verify, 4th = final beforeReplace verify.
+		if readCount == 4 && !replaced {
+			replaced = true
+			replacement := filepath.Join(dir, "editor-save.tmp")
+			if wErr := os.WriteFile(replacement, []byte("A=keep\nEDITOR_SAVE=1\n"), 0o600); wErr == nil {
+				if rErr := os.Rename(replacement, tgt); rErr != nil {
+					if isExpectedOpenDirRenameBlock(rErr) {
+						t.Skipf("Windows prevented replacing open target during read: %v", rErr)
+					}
+					t.Fatal(rErr)
+				}
+			}
+		}
+	}
+
+	code, _, errOut := runCLI([]string{"sync", "--dir", dir}, "")
+	if !replaced {
+		t.Fatalf("expected replacement hook to fire on final verification read (readCount=%d code=%d stderr=%q)", readCount, code, errOut)
+	}
+	if code != ExitError || !strings.Contains(errOut, "replaced while reading") {
+		t.Fatalf("expected abort when target is replaced during final verification read, got code=%d stderr=%q", code, errOut)
+	}
+	got, _ := os.ReadFile(tgt)
+	if string(got) != "A=keep\nEDITOR_SAVE=1\n" {
+		t.Fatalf("editor replacement during read was overwritten: %q", string(got))
+	}
+}
+
+func TestRemoveTempIfSameRefusesNilExpectedAndMismatchedIdentity(t *testing.T) {
+	dir := t.TempDir()
+	keepPath := filepath.Join(dir, "keep.tmp")
+	otherPath := filepath.Join(dir, "other.tmp")
+	if err := os.WriteFile(keepPath, []byte("KEEP=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, []byte("OTHER=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dh, err := openDirHandle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dh.close()
+
+	// nil expected FileInfo must never unlink by name.
+	removeTempIfSame(dh, "keep.tmp", nil)
+	if _, err := os.Lstat(keepPath); err != nil {
+		t.Fatalf("removeTempIfSame with nil expected deleted file: %v", err)
+	}
+
+	// Mismatched FileInfo must not unlink replacement file.
+	otherInfo, err := dh.lstatEntry("other.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removeTempIfSame(dh, "keep.tmp", otherInfo)
+	if _, err := os.Lstat(keepPath); err != nil {
+		t.Fatalf("removeTempIfSame with mismatched identity deleted file: %v", err)
+	}
+
+	// Matching FileInfo unlinks cleanly.
+	keepInfo, err := dh.lstatEntry("keep.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removeTempIfSame(dh, "keep.tmp", keepInfo)
+	if _, err := os.Lstat(keepPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removeTempIfSame with matching identity should remove file, got err=%v", err)
+	}
 }
 
 func TestCLIVersionAndHelp(t *testing.T) {

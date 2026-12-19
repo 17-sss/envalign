@@ -99,3 +99,53 @@ func TestCLISyncWorksInWriteExecuteOnlyDirectory(t *testing.T) {
 		t.Fatalf("unexpected backup content in 0300 dir: %q", string(bak))
 	}
 }
+
+func TestCLISyncUnderRestrictiveUmask0777(t *testing.T) {
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tplPath, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldMask := syscall.Umask(0o777)
+	t.Cleanup(func() {
+		syscall.Umask(oldMask)
+	})
+
+	// 1. Creating a missing target under umask 0777 must still produce a readable 0600 file.
+	code, _, errOut := runCLI([]string{"sync", "--dir", dir}, "")
+	if code != ExitOK {
+		t.Fatalf("create under umask 0777 failed: code=%d stderr=%q", code, errOut)
+	}
+	info, err := os.Lstat(tgtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("new target under umask 0777 got mode %#o, want 0600", perm)
+	}
+
+	// 2. Updating with --backup under umask 0777 must preserve 0600 on both target and backup.
+	if err := os.WriteFile(tplPath, []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"sync", "--dir", dir, "--backup"}, "")
+	if code != ExitOK {
+		t.Fatalf("update with --backup under umask 0777 failed: code=%d stderr=%q", code, errOut)
+	}
+	tgtInfo, err := os.Lstat(tgtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := tgtInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("updated target under umask 0777 got mode %#o, want 0600", perm)
+	}
+	bakInfo, err := os.Lstat(tgtPath + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup under umask 0777 got mode %#o, want 0600", perm)
+	}
+}

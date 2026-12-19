@@ -3,16 +3,19 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
 
 const backupFileMode os.FileMode = 0o600
 
-// verifyEntryHook is an optional test-only hook invoked inside
-// verifyEntrySnapshot to assert verification ordering and simulate concurrent
-// filesystem changes between checks.
-var verifyEntryHook func(kind string)
+// Optional test-only hooks invoked during verification and reading to assert
+// ordering and deterministically simulate concurrent filesystem changes.
+var (
+	verifyEntryHook      func(kind string)
+	readAfterContentHook func(base string)
+)
 
 type entrySnapshot struct {
 	existed  bool
@@ -267,7 +270,131 @@ func verifyBeforeTargetWrite(snap targetSnapshot) error {
 	return verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
 }
 
-func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpInfo os.FileInfo, expectedSize int64, targetPath string) error {
+func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo, readBytes int64) error {
+	afterFD, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("%s stat failed after reading: %w", base, err)
+	}
+	if !afterFD.Mode().IsRegular() || !os.SameFile(before, afterFD) {
+		return fmt.Errorf("%s was replaced while reading; aborting", base)
+	}
+	if afterFD.Mode().Perm() != before.Mode().Perm() {
+		return fmt.Errorf("%s permissions changed while reading; aborting", base)
+	}
+	if afterFD.Size() != readBytes || !afterFD.ModTime().Equal(before.ModTime()) {
+		return fmt.Errorf("%s changed while reading; aborting", base)
+	}
+
+	afterEntry, err := dh.lstatEntry(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s was removed while reading; aborting", base)
+		}
+		return fmt.Errorf("%s lstat failed after reading: %w", base, err)
+	}
+	if afterEntry.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s became a symlink while reading; aborting", base)
+	}
+	if afterEntry.IsDir() {
+		return fmt.Errorf("%s became a directory while reading; aborting", base)
+	}
+	if !afterEntry.Mode().IsRegular() {
+		return fmt.Errorf("%s is no longer a regular file; aborting", base)
+	}
+	if !os.SameFile(before, afterEntry) {
+		return fmt.Errorf("%s was replaced while reading; aborting", base)
+	}
+	if afterEntry.Mode().Perm() != before.Mode().Perm() {
+		return fmt.Errorf("%s permissions changed while reading; aborting", base)
+	}
+	if afterEntry.Size() != readBytes || !afterEntry.ModTime().Equal(before.ModTime()) {
+		return fmt.Errorf("%s changed while reading; aborting", base)
+	}
+	return nil
+}
+
+func verifyEntryMetadata(dh *dirHandle, base, kind, fullPath string, entry entrySnapshot) error {
+	if !entry.existed {
+		info, err := dh.lstatEntry(base)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat %s %s before write: %w", kind, fullPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s %s became a symlink while envalign was running; aborting", kind, fullPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%s %s is a directory; aborting", kind, fullPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s %s is not a regular file; aborting", kind, fullPath)
+		}
+		return fmt.Errorf("%s %s was created while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
+	}
+
+	info, err := dh.lstatEntry(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s %s was removed while envalign was running; aborting", kind, fullPath)
+		}
+		return fmt.Errorf("stat %s %s before write: %w", kind, fullPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s %s became a symlink while envalign was running; aborting", kind, fullPath)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s %s is a directory; aborting", kind, fullPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s %s is not a regular file; aborting", kind, fullPath)
+	}
+	if entry.fileInfo != nil && !os.SameFile(entry.fileInfo, info) {
+		return fmt.Errorf("%s %s was replaced while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
+	}
+	if info.Mode().Perm() != entry.fileMode {
+		return fmt.Errorf("%s %s permissions changed while envalign was running; aborting", kind, fullPath)
+	}
+	if entry.fileInfo != nil {
+		if info.Size() != entry.fileInfo.Size() || !info.ModTime().Equal(entry.fileInfo.ModTime()) {
+			return fmt.Errorf("%s %s changed while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
+		}
+	}
+	return nil
+}
+
+func verifyBeforeBackupWriteFast(snap targetSnapshot) error {
+	if err := verifyParentDir(snap); err != nil {
+		return err
+	}
+	if err := verifyEntryMetadata(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target); err != nil {
+		return err
+	}
+	if snap.trackBackup {
+		backupPath := snap.path + ".bak"
+		if err := verifyEntryMetadata(snap.dh, filepath.Base(backupPath), "backup", backupPath, snap.backup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyBeforeTargetWriteFast(snap targetSnapshot) error {
+	if err := verifyParentDir(snap); err != nil {
+		return err
+	}
+	if snap.trackBackup {
+		backupPath := snap.path + ".bak"
+		if err := verifyEntryMetadata(snap.dh, filepath.Base(backupPath), "backup", backupPath, snap.backup); err != nil {
+			return err
+		}
+	}
+	return verifyEntryMetadata(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
+}
+
+func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tmpInfo os.FileInfo, expectedContent string, targetPath string) error {
+	expectedSize := int64(len(expectedContent))
 	curInfo, err := dh.lstatEntry(tmpBase)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -283,6 +410,40 @@ func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpInfo os.FileInfo,
 	}
 	if curInfo.Size() != expectedSize {
 		return fmt.Errorf("temporary file for %s was modified before publish; aborting", targetPath)
+	}
+
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek temporary file for %s before publish: %w", targetPath, err)
+	}
+	data, err := io.ReadAll(tmpFile)
+	if err != nil {
+		return fmt.Errorf("read temporary file for %s before publish: %w", targetPath, err)
+	}
+	if string(data) != expectedContent {
+		return fmt.Errorf("temporary file for %s content was modified before publish; aborting", targetPath)
+	}
+
+	// Re-check both the open descriptor and directory entry after reading so a
+	// replacement, chmod, or edit during verification cannot slip through.
+	if err := verifyReadStable(dh, tmpBase, tmpFile, tmpInfo, expectedSize); err != nil {
+		return fmt.Errorf("temporary file for %s: %w", targetPath, err)
+	}
+	return nil
+}
+
+func verifyTempLinkMatches(dh *dirHandle, tmpBase string, expected os.FileInfo, targetPath string) error {
+	curInfo, err := dh.lstatEntry(tmpBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("temporary file for %s was removed before publish; aborting", targetPath)
+		}
+		return fmt.Errorf("stat temporary file for %s before publish: %w", targetPath, err)
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(expected, curInfo) {
+		return fmt.Errorf("temporary file for %s was replaced before publish; aborting", targetPath)
+	}
+	if curInfo.Mode().Perm() != expected.Mode().Perm() {
+		return fmt.Errorf("temporary file for %s permissions changed before publish; aborting", targetPath)
 	}
 	return nil
 }
@@ -308,22 +469,20 @@ func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string,
 }
 
 func removeTempIfSame(dh *dirHandle, tmpBase string, expected os.FileInfo) {
-	if dh == nil || tmpBase == "" {
+	if dh == nil || tmpBase == "" || expected == nil {
 		return
 	}
-	if expected != nil {
-		cur, err := dh.lstatEntry(tmpBase)
-		if err != nil {
-			return
-		}
-		if cur.Mode()&os.ModeSymlink != 0 || !cur.Mode().IsRegular() || !os.SameFile(expected, cur) {
-			return
-		}
+	cur, err := dh.lstatEntry(tmpBase)
+	if err != nil {
+		return
+	}
+	if cur.Mode()&os.ModeSymlink != 0 || !cur.Mode().IsRegular() || !os.SameFile(expected, cur) {
+		return
 	}
 	dh.removeTemp(tmpBase)
 }
 
-func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error) (publishedInfo os.FileInfo, retErr error) {
+func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error, afterTempVerify func() error) (publishedInfo os.FileInfo, retErr error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
@@ -339,16 +498,9 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 		return nil, err
 	}
 
-	tmpBase, tmpFile, err := dh.createSyncedTemp(content)
+	tmpBase, tmpFile, tmpInfo, err := dh.createSyncedTemp(content)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	tmpInfo, err := tmpFile.Stat()
-	if err != nil {
-		_ = tmpFile.Truncate(0)
-		_ = tmpFile.Close()
-		dh.removeTemp(tmpBase)
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	tmpOpen := true
 	tmpRemoved := false
@@ -368,18 +520,25 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 			return nil, err
 		}
 	}
-	if err := verifyTempBeforePublish(dh, tmpBase, tmpInfo, int64(len(content)), path); err != nil {
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, content, path); err != nil {
 		return nil, err
 	}
-	publishedInfo = tmpInfo
-	if mode != 0o600 {
-		if err := tmpFile.Chmod(mode); err != nil {
-			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	if afterTempVerify != nil {
+		if err := afterTempVerify(); err != nil {
+			return nil, err
 		}
-		publishedInfo, err = tmpFile.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
-		}
+	}
+	// Explicitly apply target mode even for 0600 so restrictive Unix umasks
+	// (e.g. 0777) cannot leave an unreadable published file.
+	if err := tmpFile.Chmod(mode); err != nil {
+		return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	}
+	publishedInfo, err = tmpFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+	}
+	if err := verifyTempLinkMatches(dh, tmpBase, publishedInfo, path); err != nil {
+		return nil, err
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
@@ -434,10 +593,8 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("sync %s: %w", path, err)
 	}
-	if mode != 0o600 {
-		if err := f.Chmod(mode); err != nil {
-			return nil, fmt.Errorf("chmod %s: %w", path, err)
-		}
+	if err := f.Chmod(mode); err != nil {
+		return nil, fmt.Errorf("chmod %s: %w", path, err)
 	}
 	publishedInfo, err = f.Stat()
 	if err != nil {
@@ -453,7 +610,7 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	return publishedInfo, nil
 }
 
-func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error) (os.FileInfo, error) {
+func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error, afterTempVerify func() error) (os.FileInfo, error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
@@ -469,16 +626,9 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 		return nil, err
 	}
 
-	tmpBase, tmpFile, err := dh.createSyncedTemp(content)
+	tmpBase, tmpFile, tmpInfo, err := dh.createSyncedTemp(content)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	tmpInfo, err := tmpFile.Stat()
-	if err != nil {
-		_ = tmpFile.Truncate(0)
-		_ = tmpFile.Close()
-		dh.removeTemp(tmpBase)
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
 	}
 	tmpOpen := true
 	cleanup := true
@@ -502,18 +652,25 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 			return nil, err
 		}
 	}
-	if err := verifyTempBeforePublish(dh, tmpBase, tmpInfo, int64(len(content)), path); err != nil {
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpFile, tmpInfo, content, path); err != nil {
 		return nil, err
 	}
-	publishedInfo := tmpInfo
-	if mode != 0o600 {
-		if err := tmpFile.Chmod(mode); err != nil {
-			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	if afterTempVerify != nil {
+		if err := afterTempVerify(); err != nil {
+			return nil, err
 		}
-		publishedInfo, err = tmpFile.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
-		}
+	}
+	// Explicitly apply target mode even for 0600 so restrictive Unix umasks
+	// cannot leave an unreadable published file.
+	if err := tmpFile.Chmod(mode); err != nil {
+		return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
+	}
+	publishedInfo, err := tmpFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+	}
+	if err := verifyTempLinkMatches(dh, tmpBase, publishedInfo, path); err != nil {
+		return nil, err
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false

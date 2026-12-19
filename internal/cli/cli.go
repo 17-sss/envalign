@@ -312,12 +312,15 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			verifyBackup := func() error {
 				return verifyBeforeBackupWrite(p.snapshot)
 			}
+			verifyBackupFast := func() error {
+				return verifyBeforeBackupWriteFast(p.snapshot)
+			}
 			var bakInfo os.FileInfo
 			var bakErr error
 			if !p.snapshot.backup.existed {
-				bakInfo, bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup)
+				bakInfo, bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup, verifyBackupFast)
 			} else {
-				bakInfo, bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup)
+				bakInfo, bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup, verifyBackupFast)
 			}
 			if bakErr != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, bakErr)
@@ -334,13 +337,16 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		verifyTarget := func() error {
 			return verifyBeforeTargetWrite(p.snapshot)
 		}
+		verifyTargetFast := func() error {
+			return verifyBeforeTargetWriteFast(p.snapshot)
+		}
 		if !p.job.paths.TargetExists {
-			if _, err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget); err != nil {
+			if _, err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget, verifyTargetFast); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 		} else {
-			if _, err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget); err != nil {
+			if _, err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget, verifyTargetFast); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
