@@ -307,7 +307,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			return ExitError
 		}
 
-		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
+		mode := p.snapshot.targetMode()
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
 			if err := writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, func() error {

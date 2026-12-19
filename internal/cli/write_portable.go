@@ -3,87 +3,99 @@
 package cli
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 )
 
 type dirHandle struct {
-	dir      string
-	dirInfo  os.FileInfo
-	tmpInfos map[string]os.FileInfo
-}
-
-// statDirEager obtains a FileInfo with eagerly populated file identity (critical
-// on Windows where os.Stat defers file-ID lookup until os.SameFile is called).
-func statDirEager(dir string) (os.FileInfo, error) {
-	f, err := os.Open(dir)
-	if err == nil {
-		info, statErr := f.Stat()
-		_ = f.Close()
-		if statErr != nil {
-			return nil, fmt.Errorf("stat directory %s: %w", dir, statErr)
-		}
-		return info, nil
-	}
-	if runtime.GOOS != "windows" && errors.Is(err, os.ErrPermission) {
-		info, statErr := os.Stat(dir)
-		if statErr != nil {
-			return nil, fmt.Errorf("stat directory %s: %w", dir, statErr)
-		}
-		return info, nil
-	}
-	return nil, fmt.Errorf("open directory %s: %w", dir, err)
+	root    *os.Root
+	dirInfo os.FileInfo
 }
 
 func openDirHandle(dir string) (*dirHandle, error) {
-	info, err := statDirEager(dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open directory %s: %w", dir, err)
+	}
+	info, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("stat directory %s: %w", dir, err)
 	}
 	if !info.IsDir() {
+		_ = root.Close()
 		return nil, fmt.Errorf("path is not a directory: %s", dir)
 	}
 	return &dirHandle{
-		dir:      dir,
-		dirInfo:  info,
-		tmpInfos: make(map[string]os.FileInfo),
+		root:    root,
+		dirInfo: info,
 	}, nil
 }
 
 func (h *dirHandle) sameAsPath(dir string) (bool, error) {
-	cur, err := statDirEager(dir)
+	curRoot, err := os.OpenRoot(dir)
 	if err != nil {
 		return false, err
 	}
-	if !cur.IsDir() {
+	defer func() {
+		_ = curRoot.Close()
+	}()
+	curInfo, err := curRoot.Stat(".")
+	if err != nil {
+		return false, err
+	}
+	if !curInfo.IsDir() {
 		return false, fmt.Errorf("target parent path %s is not a directory", dir)
 	}
-	return os.SameFile(h.dirInfo, cur), nil
+	return os.SameFile(h.dirInfo, curInfo), nil
 }
 
-func (h *dirHandle) close() {}
+func (h *dirHandle) lstatEntry(base string, _ string) (os.FileInfo, error) {
+	return h.root.Lstat(base)
+}
+
+func (h *dirHandle) readEntry(base string) ([]byte, error) {
+	return h.root.ReadFile(base)
+}
+
+func (h *dirHandle) close() {
+	if h != nil && h.root != nil {
+		_ = h.root.Close()
+		h.root = nil
+	}
+}
 
 func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, error) {
-	tmp, err := os.CreateTemp(h.dir, ".envalign-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("create temp file in %s: %w", h.dir, err)
+	var name string
+	var tmp *os.File
+	var openErr error
+	for attempt := 0; attempt < 16; attempt++ {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return "", fmt.Errorf("generate temp filename: %w", err)
+		}
+		name = ".envalign-" + hex.EncodeToString(buf[:]) + ".tmp"
+		tmp, openErr = h.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if openErr == nil {
+			break
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return "", fmt.Errorf("create temp file %s: %w", name, openErr)
+		}
 	}
-	tmpPath := tmp.Name()
-	tmpBase := filepath.Base(tmpPath)
-	tmpInfo, statErr := tmp.Stat()
+	if openErr != nil {
+		return "", fmt.Errorf("create temp file: %w", openErr)
+	}
 
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = tmp.Truncate(0)
 			_ = tmp.Close()
-			if statErr == nil {
-				h.tmpInfos[tmpBase] = tmpInfo
-			}
-			h.removeTemp(tmpBase)
+			_ = h.root.Remove(name)
 		}
 	}()
 
@@ -99,38 +111,24 @@ func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, 
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("close temp file: %w", err)
 	}
-	if statErr == nil {
-		h.tmpInfos[tmpBase] = tmpInfo
-	}
 	cleanup = false
-	return tmpBase, nil
+	return name, nil
 }
 
 func (h *dirHandle) removeTemp(tmpBase string) {
-	if h == nil || tmpBase == "" {
-		return
+	if h != nil && h.root != nil && tmpBase != "" {
+		_ = h.root.Remove(tmpBase)
 	}
-	same, err := h.sameAsPath(h.dir)
-	if err != nil || !same {
-		return
-	}
-	full := filepath.Join(h.dir, tmpBase)
-	if expectedInfo, ok := h.tmpInfos[tmpBase]; ok {
-		if curTmpInfo, err := os.Lstat(full); err != nil || !os.SameFile(expectedInfo, curTmpInfo) {
-			return
-		}
-	}
-	_ = os.Remove(full)
 }
 
 func (h *dirHandle) renameTemp(tmpBase, targetBase string) error {
-	return os.Rename(filepath.Join(h.dir, tmpBase), filepath.Join(h.dir, targetBase))
+	return h.root.Rename(tmpBase, targetBase)
 }
 
 func (h *dirHandle) linkTemp(tmpBase, targetBase string) error {
-	return os.Link(filepath.Join(h.dir, tmpBase), filepath.Join(h.dir, targetBase))
+	return h.root.Link(tmpBase, targetBase)
 }
 
 func (h *dirHandle) openExclusiveFallback(targetBase string) (*os.File, error) {
-	return os.OpenFile(filepath.Join(h.dir, targetBase), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	return h.root.OpenFile(targetBase, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 }

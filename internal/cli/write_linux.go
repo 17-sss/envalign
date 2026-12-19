@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"syscall"
@@ -20,15 +21,14 @@ type dirHandle struct {
 }
 
 func linuxDirOpenFlags() int {
-	// O_PATH (010000000 = 0x200000 on asm-generic Linux architectures) lets us
-	// anchor openat/linkat/renameat/unlinkat/fstat to the directory inode even
-	// on execute+write-only (0300) directories without requiring read permission.
-	switch runtime.GOARCH {
-	case "amd64", "arm64", "386", "arm", "riscv64", "s390x", "loong64":
-		return 0x200000 | syscall.O_DIRECTORY | syscall.O_CLOEXEC
-	default:
-		return syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	// O_PATH is 0x200000 across Go-supported Linux architectures (0x1000000 on sparc64),
+	// letting us anchor openat/linkat/renameat/unlinkat/fstat to the directory inode
+	// even on execute+write-only (0300) directories without requiring read permission.
+	oPath := 0x200000
+	if runtime.GOARCH == "sparc64" {
+		oPath = 0x1000000
 	}
+	return oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC
 }
 
 func openDirHandle(dir string) (*dirHandle, error) {
@@ -65,6 +65,22 @@ func (h *dirHandle) sameAsPath(dir string) (bool, error) {
 		return false, fmt.Errorf("target parent path %s is not a directory", dir)
 	}
 	return uint64(cur.Dev) == h.dev && uint64(cur.Ino) == h.ino, nil
+}
+
+func (h *dirHandle) lstatEntry(_ string, fullPath string) (os.FileInfo, error) {
+	return os.Lstat(fullPath)
+}
+
+func (h *dirHandle) readEntry(base string) ([]byte, error) {
+	fd, err := syscall.Openat(h.fd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	defer func() {
+		_ = f.Close()
+	}()
+	return io.ReadAll(f)
 }
 
 func (h *dirHandle) close() {

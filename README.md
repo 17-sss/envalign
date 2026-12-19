@@ -20,7 +20,7 @@ Choose the option that fits your environment:
   npm install -g envalign-cli
   ```
 
-- **Go** (Go 1.23+):
+- **Go** (Go 1.25+):
 
   ```sh
   go install github.com/17-sss/envalign/cmd/envalign@latest

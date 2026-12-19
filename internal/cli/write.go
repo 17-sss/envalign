@@ -15,6 +15,8 @@ type targetSnapshot struct {
 	raw         string
 	dh          *dirHandle
 	parentCanon string
+	fileInfo    os.FileInfo
+	fileMode    os.FileMode
 }
 
 func captureTargetSnapshot(path string, existed bool, raw string) (targetSnapshot, error) {
@@ -28,13 +30,40 @@ func captureTargetSnapshot(path string, existed bool, raw string) (targetSnapsho
 		dh.close()
 		return targetSnapshot{}, fmt.Errorf("resolve target parent directory %s: %w", parent, err)
 	}
-	return targetSnapshot{
+
+	snap := targetSnapshot{
 		path:        path,
 		existed:     existed,
 		raw:         raw,
 		dh:          dh,
 		parentCanon: parentCanon,
-	}, nil
+		fileMode:    0o600,
+	}
+	if existed {
+		info, err := dh.lstatEntry(filepath.Base(path), path)
+		if err != nil {
+			dh.close()
+			return targetSnapshot{}, fmt.Errorf("stat target %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			dh.close()
+			return targetSnapshot{}, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks", path)
+		}
+		if !info.Mode().IsRegular() {
+			dh.close()
+			return targetSnapshot{}, fmt.Errorf("target path is not a regular file: %s", path)
+		}
+		snap.fileInfo = info
+		snap.fileMode = info.Mode().Perm()
+	}
+	return snap, nil
+}
+
+func (s targetSnapshot) targetMode() os.FileMode {
+	if !s.existed {
+		return 0o600
+	}
+	return s.fileMode
 }
 
 func (s *targetSnapshot) close() {
@@ -85,7 +114,13 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 		}
 	}
 
-	info, err := os.Lstat(snap.path)
+	var info os.FileInfo
+	var err error
+	if snap.dh != nil {
+		info, err = snap.dh.lstatEntry(filepath.Base(snap.path), snap.path)
+	} else {
+		info, err = os.Lstat(snap.path)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if snap.existed {
@@ -107,7 +142,18 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 	if !snap.existed {
 		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", snap.path)
 	}
-	currentBytes, err := os.ReadFile(snap.path)
+	if snap.fileInfo != nil && !os.SameFile(snap.fileInfo, info) {
+		return fmt.Errorf("target %s was replaced while envalign was running; aborting to avoid overwriting concurrent changes", snap.path)
+	}
+	if info.Mode().Perm() != snap.fileMode {
+		return fmt.Errorf("target %s permissions changed while envalign was running; aborting", snap.path)
+	}
+	var currentBytes []byte
+	if snap.dh != nil {
+		currentBytes, err = snap.dh.readEntry(filepath.Base(snap.path))
+	} else {
+		currentBytes, err = os.ReadFile(snap.path)
+	}
 	if err != nil {
 		return fmt.Errorf("re-read target %s before write: %w", snap.path, err)
 	}
@@ -244,15 +290,4 @@ func wrapCleanupErr(op string, err error) error {
 		return nil
 	}
 	return fmt.Errorf("%s: %w", op, err)
-}
-
-func targetFileMode(path string, exists bool) os.FileMode {
-	if !exists {
-		return 0o600
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return 0o600
-	}
-	return info.Mode().Perm()
 }

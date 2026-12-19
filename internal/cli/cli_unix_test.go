@@ -5,6 +5,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -46,6 +47,9 @@ func TestIsHardLinkUnsupportedClassifiesErrorsProperly(t *testing.T) {
 }
 
 func TestCLISyncWorksInWriteExecuteOnlyDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("O_PATH non-readable directory handle test is Linux-specific")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses 0300 directory permissions")
 	}

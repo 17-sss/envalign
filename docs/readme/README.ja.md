@@ -20,7 +20,7 @@ Envalign は、`.env.example` などのテンプレート環境ファイルが�
   npm install -g envalign-cli
   ```
 
-- **Go**（Go 1.23 以上）:
+- **Go**（Go 1.25 以上）:
 
   ```sh
   go install github.com/17-sss/envalign/cmd/envalign@latest

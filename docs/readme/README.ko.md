@@ -20,7 +20,7 @@ Envalign은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었�
   npm install -g envalign-cli
   ```
 
-- **Go** (Go 1.23 이상):
+- **Go** (Go 1.25 이상):
 
   ```sh
   go install github.com/17-sss/envalign/cmd/envalign@latest

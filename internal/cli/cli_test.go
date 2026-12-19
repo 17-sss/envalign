@@ -906,12 +906,17 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	defer snap.close()
 
 	backupPath := tgtPath + ".bak"
+	renamed := false
 	err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
 		if rErr := os.Rename(appDir, movedDir); rErr == nil {
+			renamed = true
 			_ = os.Symlink(otherDir, appDir)
 		}
 		return verifyTargetSnapshot(snap)
 	})
+	if !renamed {
+		t.Skip("OS prevented renaming directory while directory handle is open")
+	}
 	if err == nil || !strings.Contains(err.Error(), "parent directory") {
 		t.Fatalf("expected backup write to abort on parent replacement, got: %v", err)
 	}
@@ -922,14 +927,12 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	if len(otherEntries) != 0 {
 		t.Fatalf("redirected directory should remain untouched, found: %v", otherEntries)
 	}
-	if runtime.GOOS == "linux" {
-		movedEntries, err := os.ReadDir(movedDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(movedEntries) != 1 || movedEntries[0].Name() != ".env" {
-			t.Fatalf("moved directory should have no leftover temp files, found: %v", movedEntries)
-		}
+	movedEntries, err := os.ReadDir(movedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(movedEntries) != 1 || movedEntries[0].Name() != ".env" {
+		t.Fatalf("moved directory should have no leftover temp files, found: %v", movedEntries)
 	}
 }
 
@@ -968,6 +971,43 @@ func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) 
 	}
 	if len(entries) != 0 {
 		t.Fatalf("replacement plain directory should remain empty, found: %v", entries)
+	}
+}
+
+func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission tightening check not applicable on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("SECRET=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := captureTargetSnapshot(path, true, "SECRET=1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.close()
+
+	err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), func() error {
+		// Simulate another process tightening permissions to 0600 before rename.
+		if chErr := os.Chmod(path, 0o600); chErr != nil {
+			t.Fatal(chErr)
+		}
+		return verifyTargetSnapshot(snap)
+	})
+	if err == nil || !strings.Contains(err.Error(), "permissions changed") {
+		t.Fatalf("expected permissions-changed abort, got: %v", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("tightened 0600 permissions were weakened to %#o", perm)
 	}
 }
 
