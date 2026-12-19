@@ -151,34 +151,38 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 
 		var targetRaw string
 		var targetDoc *dotenv.Document
-		if job.paths.TargetExists {
+		var snapshot targetSnapshot
+		if needSnapshots {
+			snapshot, err = openTargetSnapshot(job.paths.Target, job.paths.TargetExists, job.backup)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			targetRaw = snapshot.target.raw
+		} else if job.paths.TargetExists {
 			targetBytes, err := os.ReadFile(job.paths.Target)
 			if err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: read target %s: %v\n", job.paths.Target, err)
 				return ExitError
 			}
 			targetRaw = string(targetBytes)
+		}
+
+		if job.paths.TargetExists {
 			targetDoc, err = dotenv.Parse(targetRaw)
 			if err != nil {
+				snapshot.close()
 				fmt.Fprintf(streams.Stderr, "envalign: parse target %s: %v\n", job.paths.Target, err)
 				return ExitError
 			}
 			if unknownLines := targetDoc.UnknownLines(); len(unknownLines) > 0 {
+				snapshot.close()
 				fmt.Fprintf(
 					streams.Stderr,
 					"envalign: target %s contains unrecognized syntax on line(s) %s; fix or comment out those lines before syncing\n",
 					job.paths.Target,
 					formatLineNumbers(unknownLines),
 				)
-				return ExitError
-			}
-		}
-
-		var snapshot targetSnapshot
-		if needSnapshots {
-			snapshot, err = captureTargetSnapshot(job.paths.Target, job.paths.TargetExists, targetRaw)
-			if err != nil {
-				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 		}
@@ -278,20 +282,14 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		return ExitOK
 	}
 
-	// Verify all target snapshots are still intact before writing any file.
+	// Verify all target and backup snapshots are still intact before writing any file.
 	for _, p := range prepared {
 		if !p.res.Changed {
 			continue
 		}
-		if err := verifyTargetSnapshot(p.snapshot); err != nil {
+		if err := verifyTargetAndBackupSnapshot(p.snapshot); err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
-		}
-		if p.job.backup && p.job.paths.TargetExists {
-			if err := ensureWritableRegularOrAbsent(p.job.paths.Target + ".bak"); err != nil {
-				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
-				return ExitError
-			}
 		}
 	}
 
@@ -302,7 +300,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			continue
 		}
 
-		if err := verifyTargetSnapshot(p.snapshot); err != nil {
+		if err := verifyTargetAndBackupSnapshot(p.snapshot); err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
@@ -310,10 +308,17 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		mode := p.snapshot.targetMode()
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, func() error {
-				return verifyTargetSnapshot(p.snapshot)
-			}); err != nil {
-				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
+			verifyBackup := func() error {
+				return verifyTargetAndBackupSnapshot(p.snapshot)
+			}
+			var bakErr error
+			if !p.snapshot.backup.existed {
+				bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup)
+			} else {
+				bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup)
+			}
+			if bakErr != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, bakErr)
 				return ExitError
 			}
 			fmt.Fprintf(streams.Stdout, "%s: backup written to %s\n", formatPrefix("envalign", p.job.name), backupPath)

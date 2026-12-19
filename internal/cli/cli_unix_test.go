@@ -25,7 +25,7 @@ func TestCLIRefusesNonRegularBackupFile(t *testing.T) {
 	}
 
 	code, _, errOut := runCLI([]string{"sync", "--dir", dir, "--backup"}, "")
-	if code != ExitError || !strings.Contains(errOut, "non-regular file") {
+	if code != ExitError || !strings.Contains(errOut, "not a regular file") {
 		t.Fatalf("expected non-regular backup refusal, got code=%d stderr=%q", code, errOut)
 	}
 	info, err := os.Lstat(fifoBak)

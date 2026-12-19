@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -53,12 +54,53 @@ func (h *dirHandle) sameAsPath(dir string) (bool, error) {
 	return os.SameFile(h.dirInfo, curInfo), nil
 }
 
-func (h *dirHandle) lstatEntry(base string, _ string) (os.FileInfo, error) {
+func (h *dirHandle) lstatEntry(base string) (os.FileInfo, error) {
 	return h.root.Lstat(base)
 }
 
-func (h *dirHandle) readEntry(base string) ([]byte, error) {
-	return h.root.ReadFile(base)
+// readAndStatEntry verifies base is a regular non-symlink entry inside h.root
+// and reads both its FileInfo and contents from the same opened file handle.
+func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, error) {
+	linfo, err := h.root.Lstat(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, false, nil
+		}
+		return "", nil, false, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", nil, false, fmt.Errorf("%s is a symlink; refusing to follow symlinks", base)
+	}
+	if linfo.IsDir() {
+		return "", nil, false, fmt.Errorf("%s is a directory", base)
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", nil, false, fmt.Errorf("%s is not a regular file", base)
+	}
+
+	f, err := h.root.Open(base)
+	if err != nil {
+		return "", nil, false, err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !os.SameFile(linfo, finfo) {
+		return "", nil, false, fmt.Errorf("%s was replaced while reading; aborting", base)
+	}
+	if !finfo.Mode().IsRegular() {
+		return "", nil, false, fmt.Errorf("%s is not a regular file", base)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return string(data), finfo, true, nil
 }
 
 func (h *dirHandle) close() {
@@ -68,14 +110,17 @@ func (h *dirHandle) close() {
 	}
 }
 
-func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, error) {
+// createSyncedTemp creates a 0600 temporary file inside h.root, writes and syncs
+// content, and returns it open at 0600 so callers can keep permissions restricted
+// until post-sync verification succeeds.
+func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, error) {
 	var name string
 	var tmp *os.File
 	var openErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		var buf [8]byte
 		if _, err := rand.Read(buf[:]); err != nil {
-			return "", fmt.Errorf("generate temp filename: %w", err)
+			return "", nil, fmt.Errorf("generate temp filename: %w", err)
 		}
 		name = ".envalign-" + hex.EncodeToString(buf[:]) + ".tmp"
 		tmp, openErr = h.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -83,11 +128,11 @@ func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, 
 			break
 		}
 		if !errors.Is(openErr, os.ErrExist) {
-			return "", fmt.Errorf("create temp file %s: %w", name, openErr)
+			return "", nil, fmt.Errorf("create temp file %s: %w", name, openErr)
 		}
 	}
 	if openErr != nil {
-		return "", fmt.Errorf("create temp file: %w", openErr)
+		return "", nil, fmt.Errorf("create temp file: %w", openErr)
 	}
 
 	cleanup := true
@@ -100,19 +145,13 @@ func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, 
 	}()
 
 	if _, err := tmp.WriteString(content); err != nil {
-		return "", fmt.Errorf("write temp file: %w", err)
+		return "", nil, fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		return "", fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close temp file: %w", err)
+		return "", nil, fmt.Errorf("sync temp file: %w", err)
 	}
 	cleanup = false
-	return name, nil
+	return name, tmp, nil
 }
 
 func (h *dirHandle) removeTemp(tmpBase string) {

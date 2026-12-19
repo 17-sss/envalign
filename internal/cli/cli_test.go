@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -713,7 +714,7 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	if err := os.WriteFile(path, []byte("ORIGINAL=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := captureTargetSnapshot(path, true, "ORIGINAL=1\n")
+	snap, err := openTargetSnapshot(path, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,11 +838,15 @@ func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
 	tgtPath := filepath.Join(appDir, ".env")
 
 	var out, errBuf bytes.Buffer
+	var renameErr, symlinkErr error
+	renamed := false
 	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
 		Stdin: &hookReader{
 			onRead: func() {
-				if err := os.Rename(appDir, movedDir); err == nil {
-					_ = os.Symlink(otherDir, appDir)
+				renameErr = os.Rename(appDir, movedDir)
+				if renameErr == nil {
+					renamed = true
+					symlinkErr = os.Symlink(otherDir, appDir)
 				}
 			},
 			r: strings.NewReader("super-secret\n"),
@@ -849,6 +854,15 @@ func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
 		Stdout: &out,
 		Stderr: &errBuf,
 	})
+	if !renamed {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
+		}
+		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
+	}
+	if symlinkErr != nil {
+		t.Skipf("symlink unsupported: %v", symlinkErr)
+	}
 	if code != ExitError || !strings.Contains(errBuf.String(), "parent directory") {
 		t.Fatalf("expected parent directory replacement abort, got code=%d stderr=%q", code, errBuf.String())
 	}
@@ -899,23 +913,31 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	if err := os.WriteFile(tgtPath, []byte("SECRET=top-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := captureTargetSnapshot(tgtPath, true, "SECRET=top-secret\n")
+	snap, err := openTargetSnapshot(tgtPath, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer snap.close()
 
 	backupPath := tgtPath + ".bak"
+	var renameErr, symlinkErr error
 	renamed := false
 	err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
-		if rErr := os.Rename(appDir, movedDir); rErr == nil {
+		renameErr = os.Rename(appDir, movedDir)
+		if renameErr == nil {
 			renamed = true
-			_ = os.Symlink(otherDir, appDir)
+			symlinkErr = os.Symlink(otherDir, appDir)
 		}
 		return verifyTargetSnapshot(snap)
 	})
 	if !renamed {
-		t.Skip("OS prevented renaming directory while directory handle is open")
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
+		}
+		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
+	}
+	if symlinkErr != nil {
+		t.Skipf("symlink unsupported: %v", symlinkErr)
 	}
 	if err == nil || !strings.Contains(err.Error(), "parent directory") {
 		t.Fatalf("expected backup write to abort on parent replacement, got: %v", err)
@@ -950,11 +972,15 @@ func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) 
 	tgtPath := filepath.Join(appDir, ".env")
 
 	var out, errBuf bytes.Buffer
+	var renameErr, mkdirErr error
+	renamed := false
 	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
 		Stdin: &hookReader{
 			onRead: func() {
-				if err := os.Rename(appDir, movedDir); err == nil {
-					_ = os.Mkdir(appDir, 0o755)
+				renameErr = os.Rename(appDir, movedDir)
+				if renameErr == nil {
+					renamed = true
+					mkdirErr = os.Mkdir(appDir, 0o755)
 				}
 			},
 			r: strings.NewReader("plain-dir-secret\n"),
@@ -962,6 +988,15 @@ func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) 
 		Stdout: &out,
 		Stderr: &errBuf,
 	})
+	if !renamed {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows prevented renaming directory while directory handle is open: %v", renameErr)
+		}
+		t.Fatalf("expected parent directory rename to succeed, got: %v", renameErr)
+	}
+	if mkdirErr != nil {
+		t.Fatalf("failed to create replacement directory: %v", mkdirErr)
+	}
 	if code != ExitError || !strings.Contains(errBuf.String(), "parent directory") {
 		t.Fatalf("expected plain directory replacement abort, got code=%d stderr=%q", code, errBuf.String())
 	}
@@ -986,19 +1021,40 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := captureTargetSnapshot(path, true, "SECRET=1\n")
+	snap, err := openTargetSnapshot(path, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer snap.close()
 
+	checkedTempPerm := false
 	err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), func() error {
+		// Verify temp file stays strictly 0600 before snapshot verification completes.
+		entries, rErr := os.ReadDir(dir)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".envalign-") && strings.HasSuffix(entry.Name(), ".tmp") {
+				info, sErr := entry.Info()
+				if sErr != nil {
+					t.Fatal(sErr)
+				}
+				if perm := info.Mode().Perm(); perm != 0o600 {
+					t.Fatalf("temp file permissions widened before verification: got %#o, want 0600", perm)
+				}
+				checkedTempPerm = true
+			}
+		}
 		// Simulate another process tightening permissions to 0600 before rename.
 		if chErr := os.Chmod(path, 0o600); chErr != nil {
 			t.Fatal(chErr)
 		}
 		return verifyTargetSnapshot(snap)
 	})
+	if !checkedTempPerm {
+		t.Fatal("expected to observe temporary file during beforeReplace verification")
+	}
 	if err == nil || !strings.Contains(err.Error(), "permissions changed") {
 		t.Fatalf("expected permissions-changed abort, got: %v", err)
 	}
@@ -1008,6 +1064,145 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("tightened 0600 permissions were weakened to %#o", perm)
+	}
+}
+
+func TestCLIInteractiveAbortsWhenBackupConcurrentlyCreatedOrModified(t *testing.T) {
+	// Case 1: .env.bak created concurrently during -i --backup prompting.
+	dir1 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt1 := filepath.Join(dir1, ".env")
+	bak1 := tgt1 + ".bak"
+	if err := os.WriteFile(tgt1, []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"sync", "--dir", dir1, "-i", "--backup"}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				_ = os.WriteFile(bak1, []byte("CONCURRENT_BACKUP=preserve\n"), 0o600)
+			},
+			r: strings.NewReader("val-b\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "backup") {
+		t.Fatalf("expected concurrent backup creation abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	gotBak1, _ := os.ReadFile(bak1)
+	if string(gotBak1) != "CONCURRENT_BACKUP=preserve\n" {
+		t.Fatalf("concurrently created backup was overwritten: %q", string(gotBak1))
+	}
+	gotTgt1, _ := os.ReadFile(tgt1)
+	if string(gotTgt1) != "A=keep\n" {
+		t.Fatalf("target was modified despite concurrent backup creation: %q", string(gotTgt1))
+	}
+
+	// Case 2: existing .env.bak modified concurrently during -i --backup prompting.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt2 := filepath.Join(dir2, ".env")
+	bak2 := tgt2 + ".bak"
+	if err := os.WriteFile(tgt2, []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bak2, []byte("OLD_BAK=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"sync", "--dir", dir2, "-i", "--backup"}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				_ = os.WriteFile(bak2, []byte("EDITED_BAK=2\n"), 0o600)
+			},
+			r: strings.NewReader("val-b\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "backup") {
+		t.Fatalf("expected concurrent backup edit abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	gotBak2, _ := os.ReadFile(bak2)
+	if string(gotBak2) != "EDITED_BAK=2\n" {
+		t.Fatalf("concurrently edited backup was overwritten: %q", string(gotBak2))
+	}
+	gotTgt2, _ := os.ReadFile(tgt2)
+	if string(gotTgt2) != "A=keep\n" {
+		t.Fatalf("target was modified despite concurrent backup edit: %q", string(gotTgt2))
+	}
+}
+
+func TestDirHandleLstatAndReadEntryTypes(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "reg.env")
+	if err := os.WriteFile(regPath, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dh, err := openDirHandle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dh.close()
+
+	// Regular file: lstatEntry and readAndStatEntry return matching SameFile info.
+	linfo, err := dh.lstatEntry("reg.env")
+	if err != nil || !linfo.Mode().IsRegular() {
+		t.Fatalf("expected regular file from lstatEntry, got info=%v err=%v", linfo, err)
+	}
+	raw, finfo, existed, err := dh.readAndStatEntry("reg.env")
+	if err != nil || !existed || raw != "A=1\n" || !os.SameFile(linfo, finfo) {
+		t.Fatalf("readAndStatEntry mismatch: raw=%q existed=%v same=%v err=%v", raw, existed, os.SameFile(linfo, finfo), err)
+	}
+
+	// Nonexistent entry: lstatEntry returns ErrNotExist, readAndStatEntry returns existed=false.
+	if _, err := dh.lstatEntry("missing.env"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrNotExist for missing.env, got %v", err)
+	}
+	if _, _, existed, err := dh.readAndStatEntry("missing.env"); err != nil || existed {
+		t.Fatalf("expected existed=false err=nil for missing.env, got existed=%v err=%v", existed, err)
+	}
+
+	// Directory: lstatEntry identifies directory, readAndStatEntry refuses it.
+	dinfo, err := dh.lstatEntry("subdir")
+	if err != nil || !dinfo.IsDir() {
+		t.Fatalf("expected directory from lstatEntry, got info=%v err=%v", dinfo, err)
+	}
+	if _, _, _, err := dh.readAndStatEntry("subdir"); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("expected directory refusal from readAndStatEntry, got %v", err)
+	}
+
+	// Symlinks (live and dangling): lstatEntry detects ModeSymlink without following; readAndStatEntry refuses.
+	if err := os.Symlink(regPath, filepath.Join(dir, "live-link")); err == nil {
+		sinfo, err := dh.lstatEntry("live-link")
+		if err != nil || sinfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlink mode from lstatEntry for live-link, got info=%v err=%v", sinfo, err)
+		}
+		if _, _, _, err := dh.readAndStatEntry("live-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink refusal from readAndStatEntry for live-link, got %v", err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "does-not-exist"), filepath.Join(dir, "dangling-link")); err == nil {
+		sinfo, err := dh.lstatEntry("dangling-link")
+		if err != nil || sinfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlink mode from lstatEntry for dangling-link, got info=%v err=%v", sinfo, err)
+		}
+		if _, _, _, err := dh.readAndStatEntry("dangling-link"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink refusal from readAndStatEntry for dangling-link, got %v", err)
+		}
 	}
 }
 

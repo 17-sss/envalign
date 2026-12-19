@@ -20,28 +20,43 @@ type dirHandle struct {
 	ino uint64
 }
 
-func linuxDirOpenFlags() int {
-	// O_PATH is 0x200000 across Go-supported Linux architectures (0x1000000 on sparc64),
-	// letting us anchor openat/linkat/renameat/unlinkat/fstat to the directory inode
-	// even on execute+write-only (0300) directories without requiring read permission.
-	oPath := 0x200000
+func linuxOPathFlag() int {
+	// O_PATH is 0x200000 across Go-supported Linux architectures (0x1000000 on sparc64).
 	if runtime.GOARCH == "sparc64" {
-		oPath = 0x1000000
+		return 0x1000000
 	}
-	return oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	return 0x200000
+}
+
+func ignoringEINTR(fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 func openDirHandle(dir string) (*dirHandle, error) {
-	flags := linuxDirOpenFlags()
-	fd, err := syscall.Open(dir, flags, 0)
-	if err != nil && errors.Is(err, syscall.EINVAL) && flags != (syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC) {
-		fd, err = syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	oPath := linuxOPathFlag()
+	var fd int
+	err := ignoringEINTR(func() error {
+		var openErr error
+		fd, openErr = syscall.Open(dir, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		return openErr
+	})
+	if err != nil && errors.Is(err, syscall.EINVAL) {
+		err = ignoringEINTR(func() error {
+			var openErr error
+			fd, openErr = syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+			return openErr
+		})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open directory %s: %w", dir, err)
 	}
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	if err := ignoringEINTR(func() error { return syscall.Fstat(fd, &st) }); err != nil {
 		_ = syscall.Close(fd)
 		return nil, fmt.Errorf("fstat directory %s: %w", dir, err)
 	}
@@ -58,7 +73,7 @@ func openDirHandle(dir string) (*dirHandle, error) {
 
 func (h *dirHandle) sameAsPath(dir string) (bool, error) {
 	var cur syscall.Stat_t
-	if err := syscall.Stat(dir, &cur); err != nil {
+	if err := ignoringEINTR(func() error { return syscall.Stat(dir, &cur) }); err != nil {
 		return false, err
 	}
 	if cur.Mode&syscall.S_IFMT != syscall.S_IFDIR {
@@ -67,12 +82,13 @@ func (h *dirHandle) sameAsPath(dir string) (bool, error) {
 	return uint64(cur.Dev) == h.dev && uint64(cur.Ino) == h.ino, nil
 }
 
-func (h *dirHandle) lstatEntry(_ string, fullPath string) (os.FileInfo, error) {
-	return os.Lstat(fullPath)
-}
-
-func (h *dirHandle) readEntry(base string) ([]byte, error) {
-	fd, err := syscall.Openat(h.fd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+func (h *dirHandle) lstatEntry(base string) (os.FileInfo, error) {
+	var fd int
+	err := ignoringEINTR(func() error {
+		var openErr error
+		fd, openErr = syscall.Openat(h.fd, base, linuxOPathFlag()|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		return openErr
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +96,47 @@ func (h *dirHandle) readEntry(base string) ([]byte, error) {
 	defer func() {
 		_ = f.Close()
 	}()
-	return io.ReadAll(f)
+	return f.Stat()
+}
+
+// readAndStatEntry opens base directly through h.fd without following symlinks,
+// returning the file's content and FileInfo from the exact same open descriptor.
+func (h *dirHandle) readAndStatEntry(base string) (string, os.FileInfo, bool, error) {
+	var fd int
+	err := ignoringEINTR(func() error {
+		var openErr error
+		fd, openErr = syscall.Openat(h.fd, base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		return openErr
+	})
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return "", nil, false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return "", nil, false, fmt.Errorf("%s is a symlink; refusing to follow symlinks", base)
+		}
+		return "", nil, false, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if info.IsDir() {
+		return "", nil, false, fmt.Errorf("%s is a directory", base)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, false, fmt.Errorf("%s is not a regular file", base)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return string(data), info, true, nil
 }
 
 func (h *dirHandle) close() {
@@ -90,31 +146,38 @@ func (h *dirHandle) close() {
 	}
 }
 
-func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, error) {
+// createSyncedTemp creates a 0600 temporary file inside h.fd, writes and syncs
+// content, and returns it open at 0600 so callers can keep permissions restricted
+// until post-sync verification succeeds.
+func (h *dirHandle) createSyncedTemp(content string) (string, *os.File, error) {
 	var name string
 	var fd int
 	var openErr error
 	for attempt := 0; attempt < 16; attempt++ {
 		var buf [8]byte
 		if _, err := rand.Read(buf[:]); err != nil {
-			return "", fmt.Errorf("generate temp filename: %w", err)
+			return "", nil, fmt.Errorf("generate temp filename: %w", err)
 		}
 		name = ".envalign-" + hex.EncodeToString(buf[:]) + ".tmp"
-		fd, openErr = syscall.Openat(
-			h.fd,
-			name,
-			syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC,
-			0o600,
-		)
+		openErr = ignoringEINTR(func() error {
+			var e error
+			fd, e = syscall.Openat(
+				h.fd,
+				name,
+				syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC,
+				0o600,
+			)
+			return e
+		})
 		if openErr == nil {
 			break
 		}
 		if !errors.Is(openErr, syscall.EEXIST) {
-			return "", fmt.Errorf("create temp file %s: %w", name, openErr)
+			return "", nil, fmt.Errorf("create temp file %s: %w", name, openErr)
 		}
 	}
 	if openErr != nil {
-		return "", fmt.Errorf("create temp file: %w", openErr)
+		return "", nil, fmt.Errorf("create temp file: %w", openErr)
 	}
 
 	tmp := os.NewFile(uintptr(fd), name)
@@ -128,29 +191,23 @@ func (h *dirHandle) createSyncedTemp(content string, mode os.FileMode) (string, 
 	}()
 
 	if _, err := tmp.WriteString(content); err != nil {
-		return "", fmt.Errorf("write temp file: %w", err)
+		return "", nil, fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return "", fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		return "", fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close temp file: %w", err)
+		return "", nil, fmt.Errorf("sync temp file: %w", err)
 	}
 	cleanup = false
-	return name, nil
+	return name, tmp, nil
 }
 
 func (h *dirHandle) removeTemp(tmpBase string) {
 	if h != nil && h.fd >= 0 && tmpBase != "" {
-		_ = syscall.Unlinkat(h.fd, tmpBase)
+		_ = ignoringEINTR(func() error { return syscall.Unlinkat(h.fd, tmpBase) })
 	}
 }
 
 func (h *dirHandle) renameTemp(tmpBase, targetBase string) error {
-	return syscall.Renameat(h.fd, tmpBase, h.fd, targetBase)
+	return ignoringEINTR(func() error { return syscall.Renameat(h.fd, tmpBase, h.fd, targetBase) })
 }
 
 func (h *dirHandle) linkTemp(tmpBase, targetBase string) error {
@@ -162,30 +219,38 @@ func (h *dirHandle) linkTemp(tmpBase, targetBase string) error {
 	if err != nil {
 		return err
 	}
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_LINKAT,
-		uintptr(h.fd),
-		uintptr(unsafe.Pointer(oldPtr)),
-		uintptr(h.fd),
-		uintptr(unsafe.Pointer(newPtr)),
-		0,
-		0,
-	)
+	err = ignoringEINTR(func() error {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_LINKAT,
+			uintptr(h.fd),
+			uintptr(unsafe.Pointer(oldPtr)),
+			uintptr(h.fd),
+			uintptr(unsafe.Pointer(newPtr)),
+			0,
+			0,
+		)
+		if errno != 0 {
+			return errno
+		}
+		return nil
+	})
 	runtime.KeepAlive(oldPtr)
 	runtime.KeepAlive(newPtr)
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return err
 }
 
 func (h *dirHandle) openExclusiveFallback(targetBase string) (*os.File, error) {
-	fd, err := syscall.Openat(
-		h.fd,
-		targetBase,
-		syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC,
-		0o600,
-	)
+	var fd int
+	err := ignoringEINTR(func() error {
+		var openErr error
+		fd, openErr = syscall.Openat(
+			h.fd,
+			targetBase,
+			syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC,
+			0o600,
+		)
+		return openErr
+	})
 	if err != nil {
 		return nil, err
 	}
