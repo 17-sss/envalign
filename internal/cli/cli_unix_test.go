@@ -44,3 +44,54 @@ func TestIsHardLinkUnsupportedClassifiesErrorsProperly(t *testing.T) {
 		t.Fatal("expected EOPNOTSUPP, EXDEV, and EPERM to be recognized as hard-link capability errors")
 	}
 }
+
+func TestCLISyncWorksInWriteExecuteOnlyDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0300 directory permissions")
+	}
+	root := t.TempDir()
+	tplPath := filepath.Join(root, ".env.example")
+	if err := os.WriteFile(tplPath, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wxDir := filepath.Join(root, "wx-only")
+	if err := os.Mkdir(wxDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(wxDir, 0o700)
+	})
+	if err := os.Chmod(wxDir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+
+	tgtPath := filepath.Join(wxDir, ".env")
+	// 1. Create a new file inside a 0300 (non-readable) directory.
+	code, _, errOut := runCLI([]string{"sync", tplPath, tgtPath}, "")
+	if code != ExitOK {
+		t.Fatalf("create in 0300 dir failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// 2. Update the existing file with --backup inside the same 0300 directory.
+	if err := os.WriteFile(tplPath, []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"sync", "--backup", tplPath, tgtPath}, "")
+	if code != ExitOK {
+		t.Fatalf("update with --backup in 0300 dir failed: code=%d stderr=%q", code, errOut)
+	}
+	got, err := os.ReadFile(tgtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "A=1\nB=2\n" {
+		t.Fatalf("unexpected target content in 0300 dir: %q", string(got))
+	}
+	bak, err := os.ReadFile(tgtPath + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bak) != "A=1\n" {
+		t.Fatalf("unexpected backup content in 0300 dir: %q", string(bak))
+	}
+}

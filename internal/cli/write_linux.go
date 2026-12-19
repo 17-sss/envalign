@@ -14,15 +14,57 @@ import (
 )
 
 type dirHandle struct {
-	fd int
+	fd  int
+	dev uint64
+	ino uint64
+}
+
+func linuxDirOpenFlags() int {
+	// O_PATH (010000000 = 0x200000 on asm-generic Linux architectures) lets us
+	// anchor openat/linkat/renameat/unlinkat/fstat to the directory inode even
+	// on execute+write-only (0300) directories without requiring read permission.
+	switch runtime.GOARCH {
+	case "amd64", "arm64", "386", "arm", "riscv64", "s390x", "loong64":
+		return 0x200000 | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	default:
+		return syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	}
 }
 
 func openDirHandle(dir string) (*dirHandle, error) {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	flags := linuxDirOpenFlags()
+	fd, err := syscall.Open(dir, flags, 0)
+	if err != nil && errors.Is(err, syscall.EINVAL) && flags != (syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC) {
+		fd, err = syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open directory %s: %w", dir, err)
 	}
-	return &dirHandle{fd: fd}, nil
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("fstat directory %s: %w", dir, err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("path is not a directory: %s", dir)
+	}
+	return &dirHandle{
+		fd:  fd,
+		dev: uint64(st.Dev),
+		ino: uint64(st.Ino),
+	}, nil
+}
+
+func (h *dirHandle) sameAsPath(dir string) (bool, error) {
+	var cur syscall.Stat_t
+	if err := syscall.Stat(dir, &cur); err != nil {
+		return false, err
+	}
+	if cur.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return false, fmt.Errorf("target parent path %s is not a directory", dir)
+	}
+	return uint64(cur.Dev) == h.dev && uint64(cur.Ino) == h.ino, nil
 }
 
 func (h *dirHandle) close() {

@@ -697,7 +697,7 @@ func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := writeNewFileAtomic(path, "OVERWRITTEN=2\n", 0o600, nil)
+	err := writeNewFileAtomic(nil, path, "OVERWRITTEN=2\n", 0o600, nil)
 	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
 		t.Fatalf("expected atomic creation conflict error, got: %v", err)
 	}
@@ -717,8 +717,9 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer snap.close()
 
-	err = writeFileAtomic(path, "UPDATED=2\n", 0o600, func() error {
+	err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, func() error {
 		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
 		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
 			t.Fatal(wErr)
@@ -902,9 +903,10 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer snap.close()
 
 	backupPath := tgtPath + ".bak"
-	err = writeFileAtomic(backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
+	err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
 		if rErr := os.Rename(appDir, movedDir); rErr == nil {
 			_ = os.Symlink(otherDir, appDir)
 		}
@@ -928,6 +930,44 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 		if len(movedEntries) != 1 || movedEntries[0].Name() != ".env" {
 			t.Fatalf("moved directory should have no leftover temp files, found: %v", movedEntries)
 		}
+	}
+}
+
+func TestCLIInteractiveAbortsWhenParentReplacedWithPlainDirectory(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	movedDir := filepath.Join(root, "app-moved")
+	if err := os.Mkdir(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join(root, ".env.example")
+	if err := os.WriteFile(tplPath, []byte("SECRET=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgtPath := filepath.Join(appDir, ".env")
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				if err := os.Rename(appDir, movedDir); err == nil {
+					_ = os.Mkdir(appDir, 0o755)
+				}
+			},
+			r: strings.NewReader("plain-dir-secret\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "parent directory") {
+		t.Fatalf("expected plain directory replacement abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	entries, err := os.ReadDir(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("replacement plain directory should remain empty, found: %v", entries)
 	}
 }
 

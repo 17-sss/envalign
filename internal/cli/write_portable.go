@@ -3,9 +3,11 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 type dirHandle struct {
@@ -14,10 +16,32 @@ type dirHandle struct {
 	tmpInfos map[string]os.FileInfo
 }
 
+// statDirEager obtains a FileInfo with eagerly populated file identity (critical
+// on Windows where os.Stat defers file-ID lookup until os.SameFile is called).
+func statDirEager(dir string) (os.FileInfo, error) {
+	f, err := os.Open(dir)
+	if err == nil {
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil {
+			return nil, fmt.Errorf("stat directory %s: %w", dir, statErr)
+		}
+		return info, nil
+	}
+	if runtime.GOOS != "windows" && errors.Is(err, os.ErrPermission) {
+		info, statErr := os.Stat(dir)
+		if statErr != nil {
+			return nil, fmt.Errorf("stat directory %s: %w", dir, statErr)
+		}
+		return info, nil
+	}
+	return nil, fmt.Errorf("open directory %s: %w", dir, err)
+}
+
 func openDirHandle(dir string) (*dirHandle, error) {
-	info, err := os.Stat(dir)
+	info, err := statDirEager(dir)
 	if err != nil {
-		return nil, fmt.Errorf("stat directory %s: %w", dir, err)
+		return nil, err
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("path is not a directory: %s", dir)
@@ -27,6 +51,17 @@ func openDirHandle(dir string) (*dirHandle, error) {
 		dirInfo:  info,
 		tmpInfos: make(map[string]os.FileInfo),
 	}, nil
+}
+
+func (h *dirHandle) sameAsPath(dir string) (bool, error) {
+	cur, err := statDirEager(dir)
+	if err != nil {
+		return false, err
+	}
+	if !cur.IsDir() {
+		return false, fmt.Errorf("target parent path %s is not a directory", dir)
+	}
+	return os.SameFile(h.dirInfo, cur), nil
 }
 
 func (h *dirHandle) close() {}
@@ -75,8 +110,8 @@ func (h *dirHandle) removeTemp(tmpBase string) {
 	if h == nil || tmpBase == "" {
 		return
 	}
-	curDirInfo, err := os.Stat(h.dir)
-	if err != nil || !os.SameFile(h.dirInfo, curDirInfo) {
+	same, err := h.sameAsPath(h.dir)
+	if err != nil || !same {
 		return
 	}
 	full := filepath.Join(h.dir, tmpBase)

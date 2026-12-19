@@ -13,30 +13,35 @@ type targetSnapshot struct {
 	path        string
 	existed     bool
 	raw         string
-	parentInfo  os.FileInfo
+	dh          *dirHandle
 	parentCanon string
 }
 
 func captureTargetSnapshot(path string, existed bool, raw string) (targetSnapshot, error) {
 	parent := filepath.Dir(path)
-	parentInfo, err := os.Stat(parent)
+	dh, err := openDirHandle(parent)
 	if err != nil {
-		return targetSnapshot{}, fmt.Errorf("stat target parent directory %s: %w", parent, err)
-	}
-	if !parentInfo.IsDir() {
-		return targetSnapshot{}, fmt.Errorf("target parent path is not a directory: %s", parent)
+		return targetSnapshot{}, err
 	}
 	parentCanon, err := filepath.EvalSymlinks(parent)
 	if err != nil {
+		dh.close()
 		return targetSnapshot{}, fmt.Errorf("resolve target parent directory %s: %w", parent, err)
 	}
 	return targetSnapshot{
 		path:        path,
 		existed:     existed,
 		raw:         raw,
-		parentInfo:  parentInfo,
+		dh:          dh,
 		parentCanon: parentCanon,
 	}, nil
+}
+
+func (s *targetSnapshot) close() {
+	if s != nil && s.dh != nil {
+		s.dh.close()
+		s.dh = nil
+	}
 }
 
 func ensureWritableRegularOrAbsent(path string) error {
@@ -61,15 +66,14 @@ func ensureWritableRegularOrAbsent(path string) error {
 
 func verifyTargetSnapshot(snap targetSnapshot) error {
 	parent := filepath.Dir(snap.path)
-	curParentInfo, err := os.Stat(parent)
-	if err != nil {
-		return fmt.Errorf("target parent directory %s is no longer accessible: %w", parent, err)
-	}
-	if !curParentInfo.IsDir() {
-		return fmt.Errorf("target parent path %s is not a directory", parent)
-	}
-	if snap.parentInfo != nil && !os.SameFile(snap.parentInfo, curParentInfo) {
-		return fmt.Errorf("target parent directory %s changed while envalign was running; aborting", parent)
+	if snap.dh != nil {
+		same, err := snap.dh.sameAsPath(parent)
+		if err != nil {
+			return fmt.Errorf("target parent directory %s is no longer accessible: %w", parent, err)
+		}
+		if !same {
+			return fmt.Errorf("target parent directory %s changed while envalign was running; aborting", parent)
+		}
 	}
 	if snap.parentCanon != "" {
 		curCanon, err := filepath.EvalSymlinks(parent)
@@ -113,18 +117,21 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 	return nil
 }
 
-func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePublish func() error) (retErr error) {
+func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error) (retErr error) {
 	if err := ensureWritableRegularOrAbsent(path); err != nil {
 		return err
 	}
 
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
-	dh, err := openDirHandle(dir)
-	if err != nil {
-		return err
+	if dh == nil {
+		var err error
+		dh, err = openDirHandle(dir)
+		if err != nil {
+			return err
+		}
+		defer dh.close()
 	}
-	defer dh.close()
 
 	tmpBase, err := dh.createSyncedTemp(content, mode)
 	if err != nil {
@@ -190,18 +197,21 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePub
 	return nil
 }
 
-func writeFileAtomic(path string, content string, mode os.FileMode, beforeReplace func() error) error {
+func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error) error {
 	if err := ensureWritableRegularOrAbsent(path); err != nil {
 		return err
 	}
 
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
-	dh, err := openDirHandle(dir)
-	if err != nil {
-		return err
+	if dh == nil {
+		var err error
+		dh, err = openDirHandle(dir)
+		if err != nil {
+			return err
+		}
+		defer dh.close()
 	}
-	defer dh.close()
 
 	tmpBase, err := dh.createSyncedTemp(content, mode)
 	if err != nil {

@@ -112,6 +112,12 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	// Read and parse every target upfront so a syntax or I/O error in a later
 	// target never leaves earlier targets partially modified.
 	prepared := make([]preparedJob, 0, len(jobs))
+	defer func() {
+		for i := range prepared {
+			prepared[i].snapshot.close()
+		}
+	}()
+	needSnapshots := opts.command == "sync" && !opts.dryRun
 	for _, job := range jobs {
 		templateBytes, err := os.ReadFile(job.paths.Template)
 		if err != nil {
@@ -168,10 +174,13 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			}
 		}
 
-		snapshot, err := captureTargetSnapshot(job.paths.Target, job.paths.TargetExists, targetRaw)
-		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
-			return ExitError
+		var snapshot targetSnapshot
+		if needSnapshots {
+			snapshot, err = captureTargetSnapshot(job.paths.Target, job.paths.TargetExists, targetRaw)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
 		}
 
 		prune := job.prune && opts.command != "check"
@@ -301,7 +310,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode, func() error {
+			if err := writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, func() error {
 				return verifyTargetSnapshot(p.snapshot)
 			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
@@ -311,14 +320,14 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		}
 
 		if !p.job.paths.TargetExists {
-			if err := writeNewFileAtomic(p.job.paths.Target, p.res.Output, mode, func() error {
+			if err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, func() error {
 				return verifyTargetSnapshot(p.snapshot)
 			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 		} else {
-			if err := writeFileAtomic(p.job.paths.Target, p.res.Output, mode, func() error {
+			if err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, func() error {
 				return verifyTargetSnapshot(p.snapshot)
 			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
