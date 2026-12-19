@@ -72,7 +72,11 @@ export function parseChecksums(raw) {
     if (!match) {
       throw new Error(`Malformed SHA256SUMS line: ${trimmed}`);
     }
-    map.set(match[2].trim(), match[1].toLowerCase());
+    const filename = match[2].trim();
+    if (map.has(filename)) {
+      throw new Error(`Duplicate SHA256SUMS entry for ${filename}`);
+    }
+    map.set(filename, match[1].toLowerCase());
   }
   return map;
 }

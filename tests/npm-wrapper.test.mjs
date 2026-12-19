@@ -100,6 +100,15 @@ test('platform mapping, archive names and checksum verification', () => {
     /SHA-256 checksum mismatch/u,
   );
   assert.throws(() => parseChecksums('invalid line'), /Malformed SHA256SUMS/u);
+  const altDigest = sha256Hex(Buffer.from('different-payload'));
+  assert.throws(
+    () => parseChecksums(`${altDigest}  envalign_0.3.0_linux_amd64.tar.gz\n${digest}  envalign_0.3.0_linux_amd64.tar.gz\n`),
+    /Duplicate SHA256SUMS entry/u,
+  );
+  assert.throws(
+    () => parseChecksums(`${digest}  envalign_0.3.0_linux_amd64.tar.gz\n${digest}  envalign_0.3.0_linux_amd64.tar.gz\n`),
+    /Duplicate SHA256SUMS entry/u,
+  );
 });
 
 test('ENVALIGN_BINARY_PATH resolves bare relative filename to an absolute path', async () => {
@@ -191,6 +200,30 @@ test('release asset gate validates upload state, size, and SHA256SUMS hash integ
       },
     }),
     /Failed to download public asset/u,
+  );
+
+  // Duplicate entry in SHA256SUMS (even if the last digest matches) must fail verification.
+  const dupChecksums = Buffer.from(
+    `${sha256Hex(Buffer.from('wrong'))}  ${archiveName(version, RELEASE_TARGETS[0])}\n${checksumsBuf.toString('utf8')}`,
+  );
+  const dupFiles = new Map(files);
+  dupFiles.set('SHA256SUMS', dupChecksums);
+  const dupRelease = {
+    ...completeRelease,
+    assets: completeRelease.assets.map((asset) => (
+      asset.name === 'SHA256SUMS' ? {...asset, size: dupChecksums.length} : asset
+    )),
+  };
+  await assert.rejects(
+    verifyReleaseAssetChecksums({
+      release: dupRelease,
+      version,
+      fetchImpl: async (url) => {
+        const name = url.slice(url.lastIndexOf('/') + 1);
+        return {ok: true, status: 200, arrayBuffer: async () => dupFiles.get(name)};
+      },
+    }),
+    /Duplicate SHA256SUMS entry/u,
   );
 
   // Corrupt one archive byte while preserving length: must fail SHA-256 verification.
