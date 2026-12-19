@@ -1,0 +1,47 @@
+{
+  "name": "envalign",
+  "version": "0.2.0",
+  "description": "Synchronize and check gitignored local .env files from a template without losing values, multiline entries, or comments.",
+  "type": "module",
+  "bin": {
+    "envalign": "./bin/envalign.js"
+  },
+  "files": [
+    "bin/envalign.js",
+    "scripts/install.mjs",
+    "scripts/npm-runtime.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "postinstall": "node ./scripts/install.mjs",
+    "pack:check": "node ./scripts/pack-check.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/17-sss/envalign.git"
+  },
+  "homepage": "https://github.com/17-sss/envalign#readme",
+  "bugs": {
+    "url": "https://github.com/17-sss/envalign/issues"
+  },
+  "author": "Hoyoung Son <xzxking17@gmail.com>",
+  "keywords": [
+    "env",
+    "dotenv",
+    "env-example",
+    "sync",
+    "cli",
+    "check",
+    "secrets",
+    "envalign"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}
