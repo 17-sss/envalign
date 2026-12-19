@@ -39,6 +39,8 @@ func (r *Result) MaskedDiff(targetLabel string) string {
 	if !r.TargetExists {
 		oldLabel = "/dev/null"
 	}
+	metadataChanged := r.TargetExists &&
+		(r.beforeHasBOM != r.afterHasBOM || r.beforeLineEnding != r.afterLineEnding)
 	return formatUnifiedDiff(
 		oldLabel,
 		targetLabel,
@@ -47,6 +49,7 @@ func (r *Result) MaskedDiff(targetLabel string) string {
 		r.beforeTrailingNL,
 		r.afterTrailingNL,
 		r.TargetExists,
+		metadataChanged,
 		defaultDiffContext,
 	)
 }
@@ -378,6 +381,7 @@ func formatUnifiedDiff(
 	before, after []string,
 	beforeTrailingNL, afterTrailingNL bool,
 	targetExists bool,
+	metadataChanged bool,
 	context int,
 ) string {
 	ops := computeDiffOps(before, after)
@@ -432,7 +436,11 @@ func formatUnifiedDiff(
 
 	if len(hunks) == 0 {
 		if targetExists {
-			b.WriteString("# (metadata-only change: BOM or line endings)\n")
+			if metadataChanged {
+				b.WriteString("# (metadata-only change: BOM or line endings)\n")
+			} else {
+				b.WriteString("# (changes hidden by masking or whitespace normalization)\n")
+			}
 		}
 		return b.String()
 	}

@@ -270,3 +270,23 @@ func TestComputeDiffOpsFallsBackCleanlyWhenTraceBudgetExceeded(t *testing.T) {
 		t.Fatalf("expected prefix/suffix preserved in fallback, got %+v", ops)
 	}
 }
+
+func TestMaskedDiffDistinguishesHiddenWhitespaceChangeFromBOMOrLineEndings(t *testing.T) {
+	templateDoc := mustParse(t, "A=1\n")
+	targetDoc := mustParse(t, "A=secret   \n")
+
+	res := Sync(templateDoc, targetDoc, Options{})
+	if !res.Changed {
+		t.Fatal("expected Changed=true when trailing whitespace after unquoted value is normalized")
+	}
+	diff := res.MaskedDiff(".env")
+	if strings.Contains(diff, "secret") {
+		t.Fatalf("secret leaked in diff:\n%s", diff)
+	}
+	if strings.Contains(diff, "BOM or line endings") {
+		t.Fatalf("diff falsely claimed BOM/line-ending change:\n%s", diff)
+	}
+	if !strings.Contains(diff, "changes hidden by masking or whitespace normalization") {
+		t.Fatalf("expected accurate masked-change notice in diff:\n%s", diff)
+	}
+}

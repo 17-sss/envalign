@@ -55,6 +55,9 @@ func Parse(input string) (*Document, error) {
 
 		// Blank or whitespace-only line.
 		if len(rest) == 0 {
+			if err := rejectBareCR(entryLine, lineText); err != nil {
+				return nil, err
+			}
 			doc.Entries = append(doc.Entries, Entry{
 				Kind: KindBlank,
 				Line: entryLine,
@@ -69,6 +72,9 @@ func Parse(input string) (*Document, error) {
 
 		// Comment or commented-out assignment.
 		if rest[0] == '#' {
+			if err := rejectBareCR(entryLine, lineText); err != nil {
+				return nil, err
+			}
 			if ca, ok := parseCommentedAssignment(entryLine, lineText, indent, rest); ok {
 				doc.Entries = append(doc.Entries, ca)
 			} else {
@@ -89,6 +95,9 @@ func Parse(input string) (*Document, error) {
 		// Active assignment attempt.
 		prefix, ok := parseAssignmentHeader(rest)
 		if !ok {
+			if err := rejectBareCR(entryLine, lineText); err != nil {
+				return nil, err
+			}
 			doc.Entries = append(doc.Entries, Entry{
 				Kind: KindUnknown,
 				Line: entryLine,
@@ -107,6 +116,9 @@ func Parse(input string) (*Document, error) {
 		}
 
 		afterEqAbs := entryStart + indentEnd + prefix.afterEqOffset
+		if err := rejectBareCR(entryLine, input[entryStart:afterEqAbs]); err != nil {
+			return nil, err
+		}
 		entry, endPos, endLine, err := scanAssignmentValue(input, entryStart, entryLine, indent, prefix, afterEqAbs)
 		if err != nil {
 			return nil, err
@@ -250,6 +262,9 @@ func scanAssignmentValue(input string, entryStart, entryLine int, indent string,
 
 	// Empty value (possibly followed by trailing spaces or inline comment).
 	if wsAfterEqAbs == lineEnd {
+		if err := rejectBareCR(entryLine, input[afterEqAbs:lineEnd]); err != nil {
+			return Entry{}, 0, 0, err
+		}
 		endLine := entryLine
 		if hasNewline {
 			endLine++
@@ -270,6 +285,9 @@ func scanAssignmentValue(input string, entryStart, entryLine int, indent string,
 
 	// Space followed by '#' immediately after '=' is an empty value with an inline comment.
 	if input[wsAfterEqAbs] == '#' && len(wsAfterEq) > 0 {
+		if err := rejectBareCR(entryLine, input[afterEqAbs:lineEnd]); err != nil {
+			return Entry{}, 0, 0, err
+		}
 		endLine := entryLine
 		if hasNewline {
 			endLine++
@@ -297,6 +315,9 @@ func scanAssignmentValue(input string, entryStart, entryLine int, indent string,
 	}
 
 	// Unquoted single-line value.
+	if err := rejectBareCR(entryLine, input[wsAfterEqAbs:lineEnd]); err != nil {
+		return Entry{}, 0, 0, err
+	}
 	rawVal, val, inlineComment := splitUnquotedInlineComment(input[wsAfterEqAbs:lineEnd])
 	endLine := entryLine
 	if hasNewline {
@@ -372,6 +393,9 @@ func scanQuotedAssignment(input string, entryStart, entryLine int, indent string
 
 	lineEnd, nextPos, hasNewline := scanLineEnd(input, closeIdx+1)
 	trailing := input[closeIdx+1 : lineEnd]
+	if err := rejectBareCR(curLine, trailing); err != nil {
+		return Entry{}, 0, 0, err
+	}
 	wsEnd := skipHorizontalSpace(trailing, 0)
 	inlineComment := ""
 	if wsEnd < len(trailing) {
@@ -491,6 +515,16 @@ func decodeDoubleQuoted(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+func rejectBareCR(line int, text string) error {
+	if strings.IndexByte(text, '\r') >= 0 {
+		return &ParseError{
+			Line:    line,
+			Message: "unsupported bare carriage return (CR); use LF or CRLF line endings",
+		}
+	}
+	return nil
 }
 
 func scanLineEnd(input string, pos int) (lineEnd int, nextPos int, hasNewline bool) {

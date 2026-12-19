@@ -254,3 +254,28 @@ func TestRenderAssignmentEmptyValueWithSpacedEqualsIsIdempotent(t *testing.T) {
 		t.Fatalf("not idempotent: first=%q second=%q", got, second)
 	}
 }
+
+func TestParseRejectsBareCRLineEndings(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"unquoted value with bare CR", "A=one\rBAD LINE\rB=two\r"},
+		{"comment with bare CR", "# header\rSECRET=1\n"},
+		{"blank line with bare CR", "   \r"},
+		{"trailing bare CR after quote", "A=\"1\"\rB=2\n"},
+		{"unrecognized line with bare CR", "BAD\rLINE\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.input)
+			if err == nil {
+				t.Fatalf("expected parse error for bare CR input %q", tc.input)
+			}
+			var pe *ParseError
+			if !errors.As(err, &pe) || !strings.Contains(pe.Message, "bare carriage return") {
+				t.Fatalf("unexpected error for %q: %v", tc.input, err)
+			}
+		})
+	}
+}

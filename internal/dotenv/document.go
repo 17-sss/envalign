@@ -128,6 +128,20 @@ func (d *Document) UnknownLines() []int {
 	return lines
 }
 
+// DuplicateKeys returns diagnostics for all duplicate active keys in the document.
+func (d *Document) DuplicateKeys() []Diagnostic {
+	if d == nil {
+		return nil
+	}
+	var dups []Diagnostic
+	for _, diag := range d.Diagnostics {
+		if diag.Code == "duplicate_key" {
+			dups = append(dups, diag)
+		}
+	}
+	return dups
+}
+
 // RenderAssignment builds a valid serialized assignment line/block from structured parts.
 func RenderAssignment(indent, exportPrefix, key, assignOp, rawValue string, quote QuoteStyle, inlineComment string) string {
 	if assignOp == "" {

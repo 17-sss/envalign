@@ -353,3 +353,12 @@ func TestSyncDoesNotActivateCommentedExampleWhenKeyIsActiveOrDuplicate(t *testin
 		t.Fatalf("duplicate commented optional not idempotent: changed=%v out=%q", again.Changed, again.Output)
 	}
 }
+
+func TestSyncDuplicateActiveTemplateKeyRemainsIdempotent(t *testing.T) {
+	templateDoc := mustParse(t, "A=one\nA=two\n")
+	first := Sync(templateDoc, nil, Options{})
+	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
+	if second.Changed || second.Output != first.Output {
+		t.Fatalf("duplicate active template key not idempotent:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
+	}
+}
