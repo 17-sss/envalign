@@ -192,16 +192,27 @@ func resolveTemplate(dir, explicit string) (string, error) {
 		if info.IsDir() {
 			return "", fmt.Errorf("template path is a directory: %s", p)
 		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("template path is not a regular file: %s", p)
+		}
 		return p, nil
 	}
 
-	var found []string
+	type templateCandidate struct {
+		path       string
+		nonRegular bool
+	}
+	var found []templateCandidate
 	for _, name := range TemplateCandidates {
 		p := filepath.Join(dir, name)
 		info, err := os.Stat(p)
-		if err == nil && !info.IsDir() {
-			found = append(found, p)
+		if err != nil || info.IsDir() {
+			continue
 		}
+		found = append(found, templateCandidate{
+			path:       p,
+			nonRegular: !info.Mode().IsRegular(),
+		})
 	}
 
 	switch len(found) {
@@ -212,11 +223,18 @@ func resolveTemplate(dir, explicit string) (string, error) {
 			strings.Join(TemplateCandidates, ", "),
 		)
 	case 1:
-		return found[0], nil
+		if found[0].nonRegular {
+			return "", fmt.Errorf("template path is not a regular file: %s", found[0].path)
+		}
+		return found[0].path, nil
 	default:
+		names := make([]string, len(found))
+		for i, c := range found {
+			names[i] = c.path
+		}
 		return "", fmt.Errorf(
 			"multiple template files found (%s); specify --template <path> to choose one",
-			strings.Join(found, ", "),
+			strings.Join(names, ", "),
 		)
 	}
 }
@@ -237,12 +255,16 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 		if info.IsDir() {
 			return "", false, fmt.Errorf("target path is a directory: %s", p)
 		}
+		if !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("target path is not a regular file: %s", p)
+		}
 		return p, true, nil
 	}
 
 	type targetCandidate struct {
-		path      string
-		isSymlink bool
+		path       string
+		isSymlink  bool
+		nonRegular bool
 	}
 	var found []targetCandidate
 	for _, name := range TargetCandidates {
@@ -255,9 +277,13 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 			found = append(found, targetCandidate{path: p, isSymlink: true})
 			continue
 		}
-		if !info.IsDir() {
-			found = append(found, targetCandidate{path: p})
+		if info.IsDir() {
+			continue
 		}
+		found = append(found, targetCandidate{
+			path:       p,
+			nonRegular: !info.Mode().IsRegular(),
+		})
 	}
 
 	switch len(found) {
@@ -266,6 +292,9 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 	case 1:
 		if found[0].isSymlink {
 			return "", false, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks (pass the resolved file path directly)", found[0].path)
+		}
+		if found[0].nonRegular {
+			return "", false, fmt.Errorf("target path is not a regular file: %s", found[0].path)
 		}
 		return found[0].path, true, nil
 	default:

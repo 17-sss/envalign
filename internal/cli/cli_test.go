@@ -154,6 +154,17 @@ func TestCLIFlagsAfterPositionalsAndValidationErrors(t *testing.T) {
 		{"--diff"},
 		{"sync", "--diff"},
 		{"--config", ""},
+		{"--template", ""},
+		{"--target", ""},
+		{"--dir", ""},
+		{"--template="},
+		{"--target="},
+		{"--dir="},
+		{"", tgtPath},
+		{tplPath, ""},
+		{"--target", "--dry-run"},
+		{"--template", "--check"},
+		{"--dir", "--diff"},
 		{"--config", "cfg.json", "--template", tplPath},
 		{"--config", "cfg.json", tplPath, tgtPath},
 		{"check", "--prune"},
@@ -646,6 +657,76 @@ func TestCLIBackupUsesRestrictivePermissions(t *testing.T) {
 	}
 	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("backup mode=%#o, want 0600", perm)
+	}
+}
+
+func TestCLIRefusesUnrecognizedTemplateSyntaxBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tplPath, []byte("PORT=3000\nFOO.BAR=secret-tpl\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"sync", "--dir", dir},
+		{"--dir", dir, "--dry-run", "--diff"},
+		{"check", "--dir", dir},
+	} {
+		code, out, errOut := runCLI(args, "")
+		if code != ExitError {
+			t.Fatalf("args %v: got exit %d, want %d (stdout=%q stderr=%q)", args, code, ExitError, out, errOut)
+		}
+		if !strings.Contains(errOut, "unrecognized syntax on line(s) 2") {
+			t.Fatalf("args %v: unexpected stderr %q", args, errOut)
+		}
+		if strings.Contains(out, "secret-tpl") || strings.Contains(errOut, "secret-tpl") {
+			t.Fatalf("args %v: leaked template unknown line content", args)
+		}
+	}
+
+	if _, err := os.Stat(tgtPath); !os.IsNotExist(err) {
+		t.Fatal("target file should not have been created from invalid template")
+	}
+}
+
+func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("EXISTING=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := writeNewFileAtomic(path, "OVERWRITTEN=2\n", 0o600)
+	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
+		t.Fatalf("expected atomic creation conflict error, got: %v", err)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != "EXISTING=1\n" {
+		t.Fatalf("existing file was clobbered: %q", string(got))
+	}
+}
+
+func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("ORIGINAL=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := writeFileAtomic(path, "UPDATED=2\n", 0o600, func() error {
+		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
+		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		return verifyTargetSnapshot(path, true, "ORIGINAL=1\n")
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed while envalign was running") {
+		t.Fatalf("expected pre-rename snapshot abort, got: %v", err)
+	}
+	got, _ := os.ReadFile(path)
+	if string(got) != "CONCURRENT=3\n" {
+		t.Fatalf("concurrent write was overwritten: %q", string(got))
 	}
 }
 

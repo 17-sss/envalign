@@ -70,6 +70,9 @@ func Discover(dir string) (string, bool, error) {
 	if info.IsDir() {
 		return "", false, fmt.Errorf("config path is a directory: %s", p)
 	}
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("config path is not a regular file: %s", p)
+	}
 	return p, true, nil
 }
 
@@ -92,6 +95,9 @@ func Load(configPath string) (*Loaded, error) {
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("config path is a directory: %s", configPath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("config path is not a regular file: %s", configPath)
 	}
 
 	data, err := os.ReadFile(configPath)

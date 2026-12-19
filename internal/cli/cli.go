@@ -122,6 +122,15 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			fmt.Fprintf(streams.Stderr, "envalign: parse template %s: %v\n", job.paths.Template, err)
 			return ExitError
 		}
+		if unknownLines := templateDoc.UnknownLines(); len(unknownLines) > 0 {
+			fmt.Fprintf(
+				streams.Stderr,
+				"envalign: template %s contains unrecognized syntax on line(s) %s; fix or comment out those lines before syncing\n",
+				job.paths.Template,
+				formatLineNumbers(unknownLines),
+			)
+			return ExitError
+		}
 
 		var targetRaw string
 		var targetDoc *dotenv.Document
@@ -252,7 +261,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			return ExitError
 		}
 		if p.job.backup && p.job.paths.TargetExists {
-			if err := rejectSymlink(p.job.paths.Target + ".bak"); err != nil {
+			if err := ensureWritableRegularOrAbsent(p.job.paths.Target + ".bak"); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
@@ -274,16 +283,25 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode); err != nil {
+			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode, nil); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
 				return ExitError
 			}
 			fmt.Fprintf(streams.Stdout, "%s: backup written to %s\n", formatPrefix("envalign", p.job.name), backupPath)
 		}
 
-		if err := writeFileAtomic(p.job.paths.Target, p.res.Output, mode); err != nil {
-			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
-			return ExitError
+		if !p.job.paths.TargetExists {
+			if err := writeNewFileAtomic(p.job.paths.Target, p.res.Output, mode); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+		} else {
+			if err := writeFileAtomic(p.job.paths.Target, p.res.Output, mode, func() error {
+				return verifyTargetSnapshot(p.job.paths.Target, true, p.targetRaw)
+			}); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
 		}
 
 		updatedCount++
@@ -584,13 +602,23 @@ func parseArgs(args []string) (cliOptions, error) {
 
 		nextValue := func() (string, error) {
 			if hasInline {
+				if strings.TrimSpace(inlineVal) == "" {
+					return "", fmt.Errorf("flag %s requires a non-empty path", name)
+				}
 				return inlineVal, nil
 			}
 			if i+1 >= len(args) {
 				return "", fmt.Errorf("flag %s requires a value", name)
 			}
+			next := args[i+1]
+			if isKnownFlagToken(next) {
+				return "", fmt.Errorf("flag %s requires a value (got flag %s; pass %s=%s or ./%s for a literal path)", name, next, name, next, next)
+			}
+			if strings.TrimSpace(next) == "" {
+				return "", fmt.Errorf("flag %s requires a non-empty path", name)
+			}
 			i++
-			return args[i], nil
+			return next, nil
 		}
 
 		switch name {
@@ -604,9 +632,6 @@ func parseArgs(args []string) (cliOptions, error) {
 			v, err := nextValue()
 			if err != nil {
 				return cliOptions{}, err
-			}
-			if strings.TrimSpace(v) == "" {
-				return cliOptions{}, errors.New("flag --config requires a non-empty path")
 			}
 			opts.configPath = v
 		case "-t", "--template":
@@ -679,6 +704,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		if opts.template != "" || opts.target != "" {
 			return cliOptions{}, errors.New("cannot mix positional <template> <target> with --template or --target")
 		}
+		if strings.TrimSpace(positionals[0]) == "" || strings.TrimSpace(positionals[1]) == "" {
+			return cliOptions{}, errors.New("positional <template> and <target> paths must not be empty")
+		}
 		opts.template = positionals[0]
 		opts.target = positionals[1]
 	default:
@@ -714,6 +742,37 @@ func parseArgs(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
+func isKnownFlagToken(arg string) bool {
+	if arg == "--" {
+		return true
+	}
+	name := arg
+	if strings.HasPrefix(arg, "--") {
+		if eq := strings.IndexByte(arg, '='); eq >= 0 {
+			name = arg[:eq]
+		}
+	}
+	switch name {
+	case "-h", "--help",
+		"-v", "--version",
+		"--config",
+		"-t", "--template",
+		"-o", "--target",
+		"-d", "--dir",
+		"-c", "--check",
+		"--strict",
+		"--disallow-empty",
+		"-n", "--dry-run",
+		"--diff",
+		"--prune",
+		"-b", "--backup",
+		"-i", "--interactive":
+		return true
+	default:
+		return false
+	}
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprint(w, `envalign - sync local .env files from a template without losing values or layout
 
@@ -733,7 +792,7 @@ Flags:
   -c, --check            Verify target against template without modifying files (exit 1 if out of sync)
       --strict           With check/--check, also fail if extra keys exist in target
       --disallow-empty   With check/--check, also fail if a present template key has an empty value
-      --prune            Remove keys in target that are absent from template (default keeps them at bottom)
+      --prune            Remove target-only keys and local-only comments/entries instead of keeping them in the extra section
   -b, --backup           Write <target>.bak before updating an existing target file
   -i, --interactive      Prompt for values of newly added keys
   -v, --version          Print version and exit
