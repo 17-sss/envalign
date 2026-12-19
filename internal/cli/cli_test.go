@@ -720,7 +720,7 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	}
 	defer snap.close()
 
-	_, err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, func() error {
+	_, err = writeFileAtomic(snap.dh, path, "UPDATED=2\n", 0o600, snap.targetOwner(), func() error {
 		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
 		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
 			t.Fatal(wErr)
@@ -928,7 +928,7 @@ func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) 
 	var renameErr, symlinkErr error
 	callbackRan := false
 	renamed := false
-	_, err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
+	_, err = writeFileAtomic(snap.dh, backupPath, "SECRET=top-secret\n", backupFileMode, fileOwner{}, func() error {
 		callbackRan = true
 		renameErr = os.Rename(appDir, movedDir)
 		if renameErr == nil {
@@ -1043,7 +1043,7 @@ func TestWriteFileAtomicAbortsWhenTargetPermissionsTightenedConcurrently(t *test
 	defer snap.close()
 
 	checkedTempPerm := false
-	_, err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), func() error {
+	_, err = writeFileAtomic(snap.dh, path, "SECRET=1\nNEW=2\n", snap.targetMode(), snap.targetOwner(), func() error {
 		// Verify temp file stays strictly 0600 before snapshot verification completes.
 		entries, rErr := os.ReadDir(dir)
 		if rErr != nil {
@@ -1462,7 +1462,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		defer snap1.close()
 
 		var replacedTmp1 string
-		_, err = writeFileAtomic(snap1.dh, tgt1, "UPDATED=2\n", 0o600, func() error {
+		_, err = writeFileAtomic(snap1.dh, tgt1, "UPDATED=2\n", 0o600, snap1.targetOwner(), func() error {
 			replacedTmp1 = findTemp(t, dir1)
 			decoy := filepath.Join(dir1, "decoy.tmp")
 			if wErr := os.WriteFile(decoy, []byte("OTHER=1\n"), 0o600); wErr != nil {
@@ -1535,7 +1535,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap3.close()
 
-		_, err = writeFileAtomic(snap3.dh, tgt3, "UPDATED=2\n", 0o600, func() error {
+		_, err = writeFileAtomic(snap3.dh, tgt3, "UPDATED=2\n", 0o600, snap3.targetOwner(), func() error {
 			tmpPath := findTemp(t, dir3)
 			if chErr := os.Chmod(tmpPath, 0o644); chErr != nil {
 				t.Fatal(chErr)
@@ -1594,7 +1594,7 @@ func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing
 		}
 		defer snap5.close()
 
-		_, err = writeFileAtomic(snap5.dh, tgt5, "UPDATED=2\n", 0o600, func() error {
+		_, err = writeFileAtomic(snap5.dh, tgt5, "UPDATED=2\n", 0o600, snap5.targetOwner(), func() error {
 			tmpPath := findTemp(t, dir5)
 			f, oErr := os.OpenFile(tmpPath, os.O_WRONLY, 0)
 			if oErr != nil {

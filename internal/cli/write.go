@@ -118,6 +118,13 @@ func (s targetSnapshot) targetMode() os.FileMode {
 	return s.target.fileMode
 }
 
+func (s targetSnapshot) targetOwner() fileOwner {
+	if !s.target.existed {
+		return fileOwner{}
+	}
+	return extractFileOwner(s.target.fileInfo)
+}
+
 func (s *targetSnapshot) recordPublishedBackup(raw string, info os.FileInfo) {
 	s.trackBackup = true
 	s.backup = entrySnapshot{
@@ -212,6 +219,9 @@ func verifyEntrySnapshot(dh *dirHandle, base, kind, fullPath string, entry entry
 	if entry.fileInfo != nil && !os.SameFile(entry.fileInfo, info) {
 		return fmt.Errorf("%s %s was replaced while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
 	}
+	if entry.fileInfo != nil && !sameFileOwner(entry.fileInfo, info) {
+		return fmt.Errorf("%s %s ownership changed while envalign was running; aborting", kind, fullPath)
+	}
 	if info.Mode().Perm() != entry.fileMode {
 		return fmt.Errorf("%s %s permissions changed while envalign was running; aborting", kind, fullPath)
 	}
@@ -278,6 +288,9 @@ func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo
 	if !afterFD.Mode().IsRegular() || !os.SameFile(before, afterFD) {
 		return fmt.Errorf("%s was replaced while reading; aborting", base)
 	}
+	if !sameFileOwner(before, afterFD) {
+		return fmt.Errorf("%s ownership changed while reading; aborting", base)
+	}
 	if afterFD.Mode().Perm() != before.Mode().Perm() {
 		return fmt.Errorf("%s permissions changed while reading; aborting", base)
 	}
@@ -303,6 +316,9 @@ func verifyReadStable(dh *dirHandle, base string, f *os.File, before os.FileInfo
 	}
 	if !os.SameFile(before, afterEntry) {
 		return fmt.Errorf("%s was replaced while reading; aborting", base)
+	}
+	if !sameFileOwner(before, afterEntry) {
+		return fmt.Errorf("%s ownership changed while reading; aborting", base)
 	}
 	if afterEntry.Mode().Perm() != before.Mode().Perm() {
 		return fmt.Errorf("%s permissions changed while reading; aborting", base)
@@ -352,6 +368,9 @@ func verifyEntryMetadata(dh *dirHandle, base, kind, fullPath string, entry entry
 	}
 	if entry.fileInfo != nil && !os.SameFile(entry.fileInfo, info) {
 		return fmt.Errorf("%s %s was replaced while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
+	}
+	if entry.fileInfo != nil && !sameFileOwner(entry.fileInfo, info) {
+		return fmt.Errorf("%s %s ownership changed while envalign was running; aborting", kind, fullPath)
 	}
 	if info.Mode().Perm() != entry.fileMode {
 		return fmt.Errorf("%s %s permissions changed while envalign was running; aborting", kind, fullPath)
@@ -405,6 +424,9 @@ func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpFile *os.File, tm
 	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(tmpInfo, curInfo) {
 		return fmt.Errorf("temporary file for %s was replaced before publish; aborting", targetPath)
 	}
+	if !sameFileOwner(tmpInfo, curInfo) {
+		return fmt.Errorf("temporary file for %s ownership changed before publish; aborting", targetPath)
+	}
 	if curInfo.Mode().Perm() != tmpInfo.Mode().Perm() {
 		return fmt.Errorf("temporary file for %s permissions changed before publish; aborting", targetPath)
 	}
@@ -442,6 +464,9 @@ func verifyTempLinkMatches(dh *dirHandle, tmpBase string, expected os.FileInfo, 
 	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(expected, curInfo) {
 		return fmt.Errorf("temporary file for %s was replaced before publish; aborting", targetPath)
 	}
+	if !sameFileOwner(expected, curInfo) {
+		return fmt.Errorf("temporary file for %s ownership changed before publish; aborting", targetPath)
+	}
 	if curInfo.Mode().Perm() != expected.Mode().Perm() {
 		return fmt.Errorf("temporary file for %s permissions changed before publish; aborting", targetPath)
 	}
@@ -458,6 +483,9 @@ func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string,
 	}
 	if publishedInfo != nil && !os.SameFile(publishedInfo, info) {
 		return fmt.Errorf("post-publish verification failed for %s: published file identity does not match written temp file", fullPath)
+	}
+	if publishedInfo != nil && !sameFileOwner(publishedInfo, info) {
+		return fmt.Errorf("post-publish verification failed for %s: published ownership does not match expected ownership", fullPath)
 	}
 	if publishedInfo != nil && info.Mode().Perm() != publishedInfo.Mode().Perm() {
 		return fmt.Errorf("post-publish verification failed for %s: published permissions %#o do not match expected %#o", fullPath, info.Mode().Perm(), publishedInfo.Mode().Perm())
@@ -610,7 +638,7 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	return publishedInfo, nil
 }
 
-func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforeReplace func() error, afterTempVerify func() error) (os.FileInfo, error) {
+func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, wantOwner fileOwner, beforeReplace func() error, afterTempVerify func() error) (os.FileInfo, error) {
 	dir := filepath.Dir(path)
 	targetBase := filepath.Base(path)
 	if dh == nil {
@@ -659,6 +687,12 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 		if err := afterTempVerify(); err != nil {
 			return nil, err
 		}
+	}
+	// Restore existing target UID/GID while the temp file is still 0600,
+	// before applying broader permission bits such as group-read (e.g. 0640
+	// inside a setgid shared directory).
+	if err := preserveTempOwnership(tmpFile, wantOwner, path); err != nil {
+		return nil, err
 	}
 	// Explicitly apply target mode even for 0600 so restrictive Unix umasks
 	// cannot leave an unreadable published file.
