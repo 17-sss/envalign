@@ -14,6 +14,10 @@ const (
 	RedactedValueMask = "<redacted>"
 	// OverrideValueMask replaces non-empty interactive override values in masked diffs.
 	OverrideValueMask = "<override>"
+	// RedactedLocalComment replaces local-only comment lines in target during masked diff rendering.
+	RedactedLocalComment = "# <redacted local comment>"
+	// RedactedInlineComment replaces local-only inline comments in target during masked diff rendering.
+	RedactedInlineComment = " # <redacted comment>"
 	// RedactedUnknownLine replaces unrecognized raw lines in target during masked diff rendering.
 	RedactedUnknownLine = "<redacted unknown line>"
 
@@ -21,7 +25,8 @@ const (
 )
 
 // MaskedDiff returns a unified diff preview between target and synced output with
-// all existing local secret values masked. Returns an empty string when unchanged.
+// all existing local secret values and non-template local comments masked.
+// Returns an empty string when unchanged.
 func (r *Result) MaskedDiff(targetLabel string) string {
 	if r == nil || !r.Changed {
 		return ""
@@ -45,9 +50,56 @@ func (r *Result) MaskedDiff(targetLabel string) string {
 	)
 }
 
-func maskAssignment(entry dotenv.Entry, mask string) string {
+func collectTemplatePublicText(template *dotenv.Document) (commentRaw map[string]bool, inlineComments map[string]bool) {
+	commentRaw = map[string]bool{
+		ExtraSectionHeader: true,
+	}
+	inlineComments = make(map[string]bool)
+	if template == nil {
+		return commentRaw, inlineComments
+	}
+	for _, entry := range template.Entries {
+		switch entry.Kind {
+		case dotenv.KindComment, dotenv.KindCommentedAssignment:
+			commentRaw[entry.Raw] = true
+			if entry.InlineComment != "" {
+				inlineComments[entry.InlineComment] = true
+			}
+		case dotenv.KindAssignment:
+			if entry.InlineComment != "" {
+				inlineComments[entry.InlineComment] = true
+			}
+		}
+	}
+	return commentRaw, inlineComments
+}
+
+func maskInlineComment(inlineComment string, templateInlineComments map[string]bool) string {
+	if inlineComment == "" {
+		return ""
+	}
+	if templateInlineComments[inlineComment] {
+		return inlineComment
+	}
+	return RedactedInlineComment
+}
+
+func maskLocalComment(entry dotenv.Entry) string {
+	return entry.Indent + RedactedLocalComment
+}
+
+func maskAssignment(entry dotenv.Entry, mask string, templateInlineComments map[string]bool) string {
+	inlineComment := maskInlineComment(entry.InlineComment, templateInlineComments)
 	if entry.Value == "" {
-		return entry.Raw
+		return dotenv.RenderAssignment(
+			entry.Indent,
+			entry.ExportPrefix,
+			entry.Key,
+			entry.AssignOp,
+			entry.RawValue,
+			entry.Quote,
+			inlineComment,
+		)
 	}
 	return dotenv.RenderAssignment(
 		entry.Indent,
@@ -56,63 +108,71 @@ func maskAssignment(entry dotenv.Entry, mask string) string {
 		entry.AssignOp,
 		mask,
 		dotenv.QuoteNone,
-		entry.InlineComment,
+		inlineComment,
 	)
 }
 
-func maskCommentedAssignment(entry dotenv.Entry, mask string) string {
-	if entry.Value == "" {
-		return entry.Raw
-	}
+func maskCommentedAssignment(entry dotenv.Entry, mask string, templateInlineComments map[string]bool) string {
+	inlineComment := maskInlineComment(entry.InlineComment, templateInlineComments)
 	rest := strings.TrimPrefix(entry.Raw, entry.Indent)
 	if len(rest) == 0 || rest[0] != '#' {
-		return mask
+		return entry.Indent + RedactedLocalComment
 	}
 	afterHash := 1
 	for afterHash < len(rest) && (rest[afterHash] == ' ' || rest[afterHash] == '\t') {
 		afterHash++
 	}
 	hashPrefix := rest[:afterHash]
+	rawVal := mask
+	quote := dotenv.QuoteNone
+	if entry.Value == "" {
+		rawVal = entry.RawValue
+		quote = entry.Quote
+	}
 	return entry.Indent + hashPrefix + dotenv.RenderAssignment(
 		"",
 		entry.ExportPrefix,
 		entry.Key,
 		entry.AssignOp,
-		mask,
-		dotenv.QuoteNone,
-		entry.InlineComment,
+		rawVal,
+		quote,
+		inlineComment,
 	)
 }
 
-func buildMaskedBefore(template, target *dotenv.Document, consumed map[string]bool, prune bool) []string {
+func buildMaskedBefore(
+	target *dotenv.Document,
+	consumed map[string]bool,
+	prune bool,
+	templateCommentRaw map[string]bool,
+	templateInlineComments map[string]bool,
+) []string {
 	if target == nil {
 		return nil
-	}
-	templateCommentedRaw := make(map[string]bool)
-	if template != nil {
-		for _, entry := range template.Entries {
-			if entry.Kind == dotenv.KindCommentedAssignment {
-				templateCommentedRaw[entry.Raw] = true
-			}
-		}
 	}
 
 	var lines []string
 	for _, entry := range target.Entries {
 		switch entry.Kind {
-		case dotenv.KindBlank, dotenv.KindComment:
+		case dotenv.KindBlank:
 			lines = appendDisplayLines(lines, entry.Raw)
+		case dotenv.KindComment:
+			if templateCommentRaw[entry.Raw] {
+				lines = appendDisplayLines(lines, entry.Raw)
+			} else {
+				lines = append(lines, maskLocalComment(entry))
+			}
 		case dotenv.KindAssignment:
 			mask := PreservedValueMask
 			if prune && !consumed[entry.Key] {
 				mask = RedactedValueMask
 			}
-			lines = appendDisplayLines(lines, maskAssignment(entry, mask))
+			lines = appendDisplayLines(lines, maskAssignment(entry, mask, templateInlineComments))
 		case dotenv.KindCommentedAssignment:
-			if templateCommentedRaw[entry.Raw] {
+			if templateCommentRaw[entry.Raw] {
 				lines = appendDisplayLines(lines, entry.Raw)
 			} else {
-				lines = appendDisplayLines(lines, maskCommentedAssignment(entry, RedactedValueMask))
+				lines = appendDisplayLines(lines, maskCommentedAssignment(entry, RedactedValueMask, templateInlineComments))
 			}
 		case dotenv.KindUnknown:
 			lines = append(lines, RedactedUnknownLine)

@@ -73,9 +73,10 @@ func Parse(input string) (*Document, error) {
 				doc.Entries = append(doc.Entries, ca)
 			} else {
 				doc.Entries = append(doc.Entries, Entry{
-					Kind: KindComment,
-					Line: entryLine,
-					Raw:  lineText,
+					Kind:   KindComment,
+					Line:   entryLine,
+					Raw:    lineText,
+					Indent: indent,
 				})
 			}
 			pos = nextPos

@@ -220,3 +220,37 @@ func TestRenderAssignmentSeparatesTightInlineCommentOnUnquotedValue(t *testing.T
 		t.Fatalf("unexpected re-parsed entry: %+v", entry)
 	}
 }
+
+func TestRenderAssignmentQuotesHashLeadingValueAfterSpacedEquals(t *testing.T) {
+	got := RenderAssignment("", "", "TOKEN", " = ", "#synthetic", QuoteNone, " # note")
+	if got != `TOKEN = "#synthetic" # note` {
+		t.Fatalf("got %q, want %q", got, `TOKEN = "#synthetic" # note`)
+	}
+	doc, err := Parse(got + "\n")
+	if err != nil {
+		t.Fatalf("re-parse failed: %v", err)
+	}
+	entry := doc.ActiveAssignments()["TOKEN"]
+	if entry.Value != "#synthetic" || entry.InlineComment != " # note" {
+		t.Fatalf("re-parsed entry mismatch: %+v", entry)
+	}
+}
+
+func TestRenderAssignmentEmptyValueWithSpacedEqualsIsIdempotent(t *testing.T) {
+	got := RenderAssignment("", "", "TOKEN", " = ", "", QuoteNone, " # note")
+	if got != "TOKEN = # note" {
+		t.Fatalf("got %q, want %q", got, "TOKEN = # note")
+	}
+	doc, err := Parse(got + "\n")
+	if err != nil {
+		t.Fatalf("re-parse failed: %v", err)
+	}
+	entry := doc.ActiveAssignments()["TOKEN"]
+	if entry.Value != "" || entry.InlineComment != " # note" {
+		t.Fatalf("re-parsed entry mismatch: %+v", entry)
+	}
+	second := RenderAssignment("", "", "TOKEN", " = ", entry.RawValue, entry.Quote, entry.InlineComment)
+	if second != got {
+		t.Fatalf("not idempotent: first=%q second=%q", got, second)
+	}
+}

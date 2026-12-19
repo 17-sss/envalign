@@ -58,10 +58,10 @@ func TestMaskedDiffHidesAllTargetSecretsWhileShowingLayoutAndAdditions(t *testin
 		" # REDIS_URL=redis://localhost:6379\n",
 		" API_KEY=<preserved>\n",
 		" PEM_KEY=<preserved>\n",
-		"-# OLD_COMMENTED_SECRET=<redacted>\n",
-		"-<redacted unknown line>\n",
 		"+" + ExtraSectionHeader + "\n",
+		" # OLD_COMMENTED_SECRET=<redacted>\n",
 		" LEGACY_SECRET=<preserved>\n",
+		" <redacted unknown line>\n",
 	}
 	for _, frag := range expectedFragments {
 		if !strings.Contains(diff, frag) {
@@ -163,6 +163,44 @@ func TestMaskedDiffSeparatesDistantHunks(t *testing.T) {
 	diff := res.MaskedDiff(".env")
 	if count := strings.Count(diff, "@@ "); count != 2 {
 		t.Fatalf("expected 2 separate hunks, got %d:\n%s", count, diff)
+	}
+}
+
+func TestMaskedDiffRedactsLocalCommentsAndInlineComments(t *testing.T) {
+	templateDoc := mustParse(t, "# Public Header\nA=1 # public note\nEMPTY=\n")
+	targetDoc := mustParse(t, strings.Join([]string{
+		"# token = synthetic_lower",
+		"# API-KEY=synthetic_hyphen",
+		"# backup password is hunter2",
+		"A=secret_val # local inline secret_inline",
+		"EMPTY= # empty inline secret_empty_inline",
+		"",
+	}, "\n"))
+
+	for _, prune := range []bool{false, true} {
+		res := Sync(templateDoc, targetDoc, Options{Prune: prune})
+		diff := res.MaskedDiff(".env")
+		if diff == "" {
+			t.Fatalf("prune=%v: expected non-empty diff", prune)
+		}
+		for _, leaked := range []string{
+			"synthetic_lower",
+			"synthetic_hyphen",
+			"hunter2",
+			"secret_val",
+			"secret_inline",
+			"secret_empty_inline",
+		} {
+			if strings.Contains(diff, leaked) {
+				t.Fatalf("prune=%v: leaked %q in diff:\n%s", prune, leaked, diff)
+			}
+		}
+		if !strings.Contains(diff, "# <redacted local comment>") {
+			t.Fatalf("prune=%v: expected redacted local comment marker in diff:\n%s", prune, diff)
+		}
+		if !strings.Contains(diff, "A=<preserved> # <redacted comment>") {
+			t.Fatalf("prune=%v: expected redacted inline comment in diff:\n%s", prune, diff)
+		}
 	}
 }
 

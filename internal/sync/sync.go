@@ -102,11 +102,12 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		}
 	}
 
+	templateActiveKeys := template.ActiveAssignments()
+	templateCommentRaw, templateInlineComments := collectTemplatePublicText(template)
+
 	targetActive := map[string]dotenv.Entry{}
-	var targetOrdered []dotenv.Entry
 	if target != nil {
 		targetActive = target.ActiveAssignments()
-		targetOrdered = target.ActiveEntriesOrdered()
 	}
 
 	consumed := make(map[string]bool, len(targetActive))
@@ -171,7 +172,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					InlineComment: inlineComment,
 				}
 				out.Entries = append(out.Entries, outEntry)
-				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask))
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask, templateInlineComments))
 				if !recordedKept[entry.Key] {
 					recordedKept[entry.Key] = true
 					change := KeyChange{Key: entry.Key, Line: entry.Line}
@@ -209,7 +210,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					InlineComment: entry.InlineComment,
 				}
 				out.Entries = append(out.Entries, outEntry)
-				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask))
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask, templateInlineComments))
 			} else {
 				out.Entries = append(out.Entries, entry)
 				maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
@@ -221,50 +222,54 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 
 		case dotenv.KindCommentedAssignment:
 			// If the user explicitly uncommented and set this optional key in target,
-			// preserve it in place rather than relegating it to Extra/Deprecated.
-			if existing, ok := targetActive[entry.Key]; ok {
-				consumed[entry.Key] = true
-				exportPrefix := existing.ExportPrefix
-				if exportPrefix == "" {
-					exportPrefix = entry.ExportPrefix
-				}
-				inlineComment := existing.InlineComment
-				if inlineComment == "" {
-					inlineComment = entry.InlineComment
-				}
-				rendered := dotenv.RenderAssignment(
-					entry.Indent,
-					exportPrefix,
-					entry.Key,
-					entry.AssignOp,
-					existing.RawValue,
-					existing.Quote,
-					inlineComment,
-				)
-				outEntry := dotenv.Entry{
-					Kind:          dotenv.KindAssignment,
-					Line:          entry.Line,
-					Raw:           rendered,
-					Indent:        entry.Indent,
-					ExportPrefix:  exportPrefix,
-					Key:           entry.Key,
-					AssignOp:      entry.AssignOp,
-					RawValue:      existing.RawValue,
-					Value:         existing.Value,
-					Quote:         existing.Quote,
-					InlineComment: inlineComment,
-				}
-				out.Entries = append(out.Entries, outEntry)
-				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask))
-				if !recordedKept[entry.Key] {
-					recordedKept[entry.Key] = true
-					change := KeyChange{Key: entry.Key, Line: entry.Line, Uncommented: true}
-					res.Kept = append(res.Kept, change)
-					if existing.Value == "" {
-						res.Empty = append(res.Empty, change)
+			// preserve it in place unless the template already defines an active assignment
+			// for the same key or an earlier commented example already consumed it.
+			_, hasActiveInTemplate := templateActiveKeys[entry.Key]
+			if !hasActiveInTemplate && !consumed[entry.Key] {
+				if existing, ok := targetActive[entry.Key]; ok {
+					consumed[entry.Key] = true
+					exportPrefix := existing.ExportPrefix
+					if exportPrefix == "" {
+						exportPrefix = entry.ExportPrefix
 					}
+					inlineComment := existing.InlineComment
+					if inlineComment == "" {
+						inlineComment = entry.InlineComment
+					}
+					rendered := dotenv.RenderAssignment(
+						entry.Indent,
+						exportPrefix,
+						entry.Key,
+						entry.AssignOp,
+						existing.RawValue,
+						existing.Quote,
+						inlineComment,
+					)
+					outEntry := dotenv.Entry{
+						Kind:          dotenv.KindAssignment,
+						Line:          entry.Line,
+						Raw:           rendered,
+						Indent:        entry.Indent,
+						ExportPrefix:  exportPrefix,
+						Key:           entry.Key,
+						AssignOp:      entry.AssignOp,
+						RawValue:      existing.RawValue,
+						Value:         existing.Value,
+						Quote:         existing.Quote,
+						InlineComment: inlineComment,
+					}
+					out.Entries = append(out.Entries, outEntry)
+					maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask, templateInlineComments))
+					if !recordedKept[entry.Key] {
+						recordedKept[entry.Key] = true
+						change := KeyChange{Key: entry.Key, Line: entry.Line, Uncommented: true}
+						res.Kept = append(res.Kept, change)
+						if existing.Value == "" {
+							res.Empty = append(res.Empty, change)
+						}
+					}
+					continue
 				}
-				continue
 			}
 
 			out.Entries = append(out.Entries, entry)
@@ -272,20 +277,36 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		}
 	}
 
-	var extras []dotenv.Entry
-	for _, entry := range targetOrdered {
-		if consumed[entry.Key] {
-			continue
+	var extraEntries []dotenv.Entry
+	var extraKeyChanges []KeyChange
+	if target != nil {
+		seenExtraKey := make(map[string]bool)
+		for _, entry := range target.Entries {
+			switch entry.Kind {
+			case dotenv.KindAssignment:
+				if consumed[entry.Key] || seenExtraKey[entry.Key] {
+					continue
+				}
+				seenExtraKey[entry.Key] = true
+				finalEntry := targetActive[entry.Key]
+				extraEntries = append(extraEntries, finalEntry)
+				extraKeyChanges = append(extraKeyChanges, KeyChange{Key: finalEntry.Key, Line: finalEntry.Line})
+			case dotenv.KindComment, dotenv.KindCommentedAssignment:
+				if templateCommentRaw[entry.Raw] {
+					continue
+				}
+				extraEntries = append(extraEntries, entry)
+			case dotenv.KindUnknown:
+				extraEntries = append(extraEntries, entry)
+			}
 		}
-		extras = append(extras, entry)
 	}
 
-	if len(extras) > 0 {
+	if len(extraEntries) > 0 {
 		if opts.Prune {
-			for _, entry := range extras {
-				res.Pruned = append(res.Pruned, KeyChange{Key: entry.Key, Line: entry.Line})
-			}
+			res.Pruned = append(res.Pruned, extraKeyChanges...)
 		} else {
+			res.Extra = append(res.Extra, extraKeyChanges...)
 			if len(out.Entries) > 0 && out.Entries[len(out.Entries)-1].Kind != dotenv.KindBlank {
 				out.Entries = append(out.Entries, dotenv.Entry{Kind: dotenv.KindBlank, Raw: ""})
 				maskedAfter = appendDisplayLines(maskedAfter, "")
@@ -295,10 +316,18 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 				Raw:  ExtraSectionHeader,
 			})
 			maskedAfter = appendDisplayLines(maskedAfter, ExtraSectionHeader)
-			for _, entry := range extras {
+			for _, entry := range extraEntries {
 				out.Entries = append(out.Entries, entry)
-				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(entry, PreservedValueMask))
-				res.Extra = append(res.Extra, KeyChange{Key: entry.Key, Line: entry.Line})
+				switch entry.Kind {
+				case dotenv.KindAssignment:
+					maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(entry, PreservedValueMask, templateInlineComments))
+				case dotenv.KindComment:
+					maskedAfter = appendDisplayLines(maskedAfter, maskLocalComment(entry))
+				case dotenv.KindCommentedAssignment:
+					maskedAfter = appendDisplayLines(maskedAfter, maskCommentedAssignment(entry, RedactedValueMask, templateInlineComments))
+				case dotenv.KindUnknown:
+					maskedAfter = append(maskedAfter, RedactedUnknownLine)
+				}
 			}
 		}
 	}
@@ -310,7 +339,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		res.Changed = res.Output != target.Format()
 	}
 
-	res.maskedBefore = buildMaskedBefore(template, target, consumed, opts.Prune)
+	res.maskedBefore = buildMaskedBefore(target, consumed, opts.Prune, templateCommentRaw, templateInlineComments)
 	res.maskedAfter = maskedAfter
 	if target != nil {
 		res.beforeTrailingNL = target.TrailingNewline
@@ -333,7 +362,7 @@ func FormatInteractiveValue(val string) (string, dotenv.QuoteStyle) {
 	if val[0] == ' ' || val[0] == '\t' || val[len(val)-1] == ' ' || val[len(val)-1] == '\t' {
 		needsQuotes = true
 	}
-	if val[0] == '"' || val[0] == '\'' || val[0] == '`' {
+	if val[0] == '"' || val[0] == '\'' || val[0] == '`' || val[0] == '#' {
 		needsQuotes = true
 	}
 	for i := 0; i < len(val); i++ {
