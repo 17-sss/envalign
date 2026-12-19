@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | `check` 모드에서 템플릿에 없는 extra 키도 실패(종료 코드 `1`)로 처리 |
 | `--disallow-empty` | `check` 모드에서 값은 비어 있는 템플릿 키(`KEY=`)도 실패(종료 코드 `1`)로 처리 |
 | `--prune` | 템플릿에 없는 키와 로컬 전용 주석·비활성 항목을 하단 섹션에 남기지 않고 제거 |
-| `-b, --backup` | 기존 타겟을 덮어쓰기 전에 `<target>.bak` (`0600` 권한) 생성 |
+| `-b, --backup` | 기존 타겟을 덮어쓰기 전에 `<target>.bak` 생성 (Unix에서는 `0600` 권한, Windows에서는 상위 디렉터리 ACL 상속) |
 | `-i, --interactive` | 새로 추가되는 키의 값을 표준 입력으로 프롬프트 |
 | `-v, --version` | 내장된 `VERSION` 기준 버전 출력 (`envalign version`과 동일) |
 

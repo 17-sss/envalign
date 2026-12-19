@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | Con `check`/`--check`, también falla (código `1`) si existen claves extra |
 | `--disallow-empty` | Con `check`/`--check`, también falla (código `1`) si una clave de plantilla tiene valor vacío |
 | `--prune` | Elimina claves ausentes de la plantilla y comentarios/entradas locales en lugar de conservarlos en la sección extra |
-| `-b, --backup` | Crea `<target>.bak` (permisos `0600`) antes de sobrescribir un destino existente |
+| `-b, --backup` | Crea `<target>.bak` antes de sobrescribir un destino existente (`0600` en Unix; hereda las ACL del directorio padre en Windows) |
 | `-i, --interactive` | Solicita por entrada estándar los valores de claves nuevas |
 | `-v, --version` | Muestra la versión integrada en `VERSION` (igual que `envalign version`) |
 

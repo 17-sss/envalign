@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
 | `--disallow-empty` | With `check`/`--check`, also fail (exit code `1`) when a present template key has an empty value |
 | `--prune` | Remove target-only keys and local-only comments/entries instead of preserving them in the extra section |
-| `-b, --backup` | Write `<target>.bak` (`0600` permissions) before overwriting an existing target |
+| `-b, --backup` | Write `<target>.bak` (`0600` on Unix; inherits parent directory ACLs on Windows) before overwriting an existing target |
 | `-i, --interactive` | Prompt on stdin for values of newly added keys |
 | `-v, --version` | Print embedded `VERSION` (same as `envalign version`) |
 

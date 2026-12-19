@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | 配合 `check`/`--check`，存在模板外 extra 键时也返回失败（退出码 `1`） |
 | `--disallow-empty` | 配合 `check`/`--check`，已存在的模板键值为空（`KEY=`）时也返回失败（退出码 `1`） |
 | `--prune` | 删除模板中不存在的键以及本地专用注释/被注释条目，而非保留在 Extra 区域 |
-| `-b, --backup` | 覆盖已有目标文件前先以 `0600` 权限写入 `<target>.bak` |
+| `-b, --backup` | 覆盖已有目标文件前先写入 `<target>.bak`（Unix 上为 `0600` 权限，Windows 上继承父目录 ACL） |
 | `-i, --interactive` | 通过标准输入交互填写新增键的值 |
 | `-v, --version` | 输出内嵌 `VERSION` 版本号（同 `envalign version`） |
 

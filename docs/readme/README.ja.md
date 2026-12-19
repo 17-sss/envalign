@@ -90,7 +90,7 @@ envalign sync --template .env.sample --target .env.local --backup
 | `--strict` | `check` モードでテンプレートにない extra キーも失敗（終了コード `1`）にする |
 | `--disallow-empty` | `check` モードで値が空のテンプレートキー（`KEY=`）も失敗（終了コード `1`）にする |
 | `--prune` | テンプレートにないキーやローカル専用コメント・コメントアウト項目を Extra セクションに残さず削除する |
-| `-b, --backup` | 既存ターゲットを上書きする前に `<target>.bak`（`0600` 権限）を作成する |
+| `-b, --backup` | 既存ターゲットを上書きする前に `<target>.bak` を作成する（Unix では `0600` 権限、Windows では親ディレクトリの ACL を継承） |
 | `-i, --interactive` | 新規追加されるキーの値を標準入力で対話入力する |
 | `-v, --version` | 埋め込まれた `VERSION` を表示（`envalign version` と同じ） |
 
