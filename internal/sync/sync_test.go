@@ -403,3 +403,18 @@ func TestSyncTemplateWithTrailingWhitespaceIsIdempotentOnFirstRun(t *testing.T) 
 		t.Fatalf("template with trailing whitespace required second sync:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
 	}
 }
+
+func TestSyncPreservesBOMOnBOMOnlyTarget(t *testing.T) {
+	templateDoc := mustParse(t, "A=1\n")
+	targetDoc := mustParse(t, "\xef\xbb\xbf")
+
+	res := Sync(templateDoc, targetDoc, Options{})
+	want := "\xef\xbb\xbfA=1\n"
+	if res.Output != want {
+		t.Fatalf("expected BOM preserved on BOM-only target: got %q want %q", res.Output, want)
+	}
+	second := Sync(templateDoc, mustParse(t, res.Output), Options{})
+	if second.Changed || second.Output != want {
+		t.Fatalf("second sync on BOM-only target not idempotent: changed=%v out=%q", second.Changed, second.Output)
+	}
+}

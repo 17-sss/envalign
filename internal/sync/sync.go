@@ -121,12 +121,18 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		LineEnding:      template.LineEnding,
 		TrailingNewline: template.TrailingNewline,
 	}
-	if target != nil && len(target.Entries) > 0 {
-		out.HasBOM = target.HasBOM
-		if target.LineEnding != "" {
-			out.LineEnding = target.LineEnding
+	if target != nil {
+		if target.HasBOM {
+			out.HasBOM = true
+		} else if len(target.Entries) > 0 {
+			out.HasBOM = false
 		}
-		out.TrailingNewline = target.TrailingNewline || template.TrailingNewline
+		if len(target.Entries) > 0 {
+			if target.LineEnding != "" {
+				out.LineEnding = target.LineEnding
+			}
+			out.TrailingNewline = target.TrailingNewline || template.TrailingNewline
+		}
 	}
 	if out.LineEnding == "" {
 		out.LineEnding = "\n"
