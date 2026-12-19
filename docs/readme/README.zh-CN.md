@@ -12,11 +12,11 @@ Envalign 是一个 Go CLI 工具：当 `.env.example` 等模板文件更新时�
 
 根据使用环境选择合适的方式（公开发布后可直接通过 npm 或 `go install` 安装，无需本地编译）：
 
-- **npm / npx**（Node.js 18+，从 GitHub Releases 下载 macOS/Linux/Windows `amd64`/`arm64` 预编译二进制并校验 `SHA256SUMS`）：
+- **npm / npx**（Node.js 18+，从 GitHub Releases 下载 macOS/Linux/Windows `amd64`/`arm64` 预编译二进制并校验 `SHA256SUMS`，全局安装后提供 `envalign` 命令）：
 
   ```sh
-  npx envalign --dry-run
-  npm install -g envalign
+  npx envalign-cli --dry-run
+  npm install -g envalign-cli
   ```
 
 - **Go**（Go 1.23+）：
