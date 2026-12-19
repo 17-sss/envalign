@@ -212,38 +212,42 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 				out.Entries = append(out.Entries, outEntry)
 				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask, templateInlineComments))
 			} else {
-				// Use the template's last-wins value if the template defines duplicate active
-				// entries for the same key so repeated sync runs remain idempotent.
+				// Render newly added template assignments through the same structured path
+				// used on subsequent runs (using last-wins effective entry if the template
+				// contains duplicates) so the first sync and repeated syncs stay idempotent.
 				effective := templateActiveKeys[entry.Key]
-				if effective.RawValue != entry.RawValue || effective.Quote != entry.Quote {
-					rendered := dotenv.RenderAssignment(
-						entry.Indent,
-						entry.ExportPrefix,
-						entry.Key,
-						entry.AssignOp,
-						effective.RawValue,
-						effective.Quote,
-						entry.InlineComment,
-					)
-					outEntry := dotenv.Entry{
-						Kind:          dotenv.KindAssignment,
-						Line:          entry.Line,
-						Raw:           rendered,
-						Indent:        entry.Indent,
-						ExportPrefix:  entry.ExportPrefix,
-						Key:           entry.Key,
-						AssignOp:      entry.AssignOp,
-						RawValue:      effective.RawValue,
-						Value:         effective.Value,
-						Quote:         effective.Quote,
-						InlineComment: entry.InlineComment,
-					}
-					out.Entries = append(out.Entries, outEntry)
-					maskedAfter = appendDisplayLines(maskedAfter, outEntry.Raw)
-				} else {
-					out.Entries = append(out.Entries, entry)
-					maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
+				exportPrefix := entry.ExportPrefix
+				if exportPrefix == "" {
+					exportPrefix = effective.ExportPrefix
 				}
+				inlineComment := effective.InlineComment
+				if inlineComment == "" {
+					inlineComment = entry.InlineComment
+				}
+				rendered := dotenv.RenderAssignment(
+					entry.Indent,
+					exportPrefix,
+					entry.Key,
+					entry.AssignOp,
+					effective.RawValue,
+					effective.Quote,
+					inlineComment,
+				)
+				outEntry := dotenv.Entry{
+					Kind:          dotenv.KindAssignment,
+					Line:          entry.Line,
+					Raw:           rendered,
+					Indent:        entry.Indent,
+					ExportPrefix:  exportPrefix,
+					Key:           entry.Key,
+					AssignOp:      entry.AssignOp,
+					RawValue:      effective.RawValue,
+					Value:         effective.Value,
+					Quote:         effective.Quote,
+					InlineComment: inlineComment,
+				}
+				out.Entries = append(out.Entries, outEntry)
+				maskedAfter = appendDisplayLines(maskedAfter, outEntry.Raw)
 			}
 			if !recordedAdded[entry.Key] {
 				recordedAdded[entry.Key] = true

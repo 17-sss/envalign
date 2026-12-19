@@ -355,10 +355,26 @@ func TestSyncDoesNotActivateCommentedExampleWhenKeyIsActiveOrDuplicate(t *testin
 }
 
 func TestSyncDuplicateActiveTemplateKeyRemainsIdempotent(t *testing.T) {
-	templateDoc := mustParse(t, "A=one\nA=two\n")
+	templateDoc := mustParse(t, "A=one # first\nexport A=two # second\n")
 	first := Sync(templateDoc, nil, Options{})
 	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
 	if second.Changed || second.Output != first.Output {
 		t.Fatalf("duplicate active template key not idempotent:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
+	}
+}
+
+func TestSyncTemplateWithTrailingWhitespaceIsIdempotentOnFirstRun(t *testing.T) {
+	templateDoc := mustParse(t, strings.Join([]string{
+		"UNQUOTED=value   ",
+		"QUOTED=\"value\"   ",
+		"EMPTY=   ",
+		"EMPTY_NOTE =   # note",
+		"",
+	}, "\n"))
+
+	first := Sync(templateDoc, nil, Options{})
+	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
+	if second.Changed || second.Output != first.Output {
+		t.Fatalf("template with trailing whitespace required second sync:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
 	}
 }
