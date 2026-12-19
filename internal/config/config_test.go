@@ -120,7 +120,24 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 			content: `{"targets": [{"template": "a/.env.example", "target": "shared.env"}, {"template": "b/.env.example", "target": "./shared.env"}]}`,
 			wantErr: "same target file",
 		},
+		{
+			name:    "cross target template collision",
+			content: `{"targets": [{"template": "a/.env.example", "target": "b/.env.example"}, {"template": "b/.env.example", "target": "b/.env"}]}`,
+			wantErr: "collides with",
+		},
+		{
+			name:    "backup collides with another target",
+			content: `{"targets": [{"template": "a/.env.example", "target": "app.env", "backup": true}, {"template": "b/.env.example", "target": "app.env.bak"}]}`,
+			wantErr: "backup collides",
+		},
+		{
+			name:    "backup collides with template",
+			content: `{"targets": [{"template": "a/.env.example", "target": "app.env", "backup": true}, {"template": "app.env.bak", "target": "b/.env"}]}`,
+			wantErr: "backup collides",
+		},
 	}
+
+	writeFile(t, filepath.Join(root, "app.env.bak"), "X=1\n")
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,6 +148,20 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 				t.Fatalf("Load error = %v, want substring %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsSymlinkedDirectoryAliasForNonExistentTarget(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "apps/api/.env.example"), "A=1\n")
+	if err := os.Symlink(filepath.Join(root, "apps/api"), filepath.Join(root, "api-link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	cfgPath := filepath.Join(root, DefaultFileName)
+	writeFile(t, cfgPath, `{"targets": [{"dir": "apps/api"}, {"dir": "api-link"}]}`)
+
+	if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "same target file") {
+		t.Fatalf("expected symlink-directory duplicate target error, got: %v", err)
 	}
 }
 

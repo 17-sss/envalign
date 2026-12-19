@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -415,6 +417,235 @@ func TestCLIMultiTargetInteractiveSharesStdinAcrossTargets(t *testing.T) {
 	gotB, _ := os.ReadFile(filepath.Join(root, "b/.env"))
 	if string(gotA) != "A_KEY=val-a\n" || string(gotB) != "B_KEY=val-b\n" {
 		t.Fatalf("interactive multi-target values mismatch: a=%q b=%q", string(gotA), string(gotB))
+	}
+}
+
+func TestCLIRefusesUnrecognizedTargetSyntaxWithoutLeakingContent(t *testing.T) {
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	orig := "PORT=8080\nLOCAL.KEY=do-not-delete-or-leak\n"
+	if err := os.WriteFile(tplPath, []byte("PORT=3000\nNEW=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tgtPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"sync", "--dir", dir},
+		{"--dir", dir, "--dry-run", "--diff"},
+		{"check", "--dir", dir},
+	} {
+		code, out, errOut := runCLI(args, "")
+		if code != ExitError {
+			t.Fatalf("args %v: got exit %d, want %d (stdout=%q stderr=%q)", args, code, ExitError, out, errOut)
+		}
+		if !strings.Contains(errOut, "unrecognized syntax on line(s) 2") {
+			t.Fatalf("args %v: unexpected stderr %q", args, errOut)
+		}
+		if strings.Contains(out, "do-not-delete-or-leak") || strings.Contains(errOut, "do-not-delete-or-leak") {
+			t.Fatalf("args %v: leaked unknown line content", args)
+		}
+	}
+
+	after, _ := os.ReadFile(tgtPath)
+	if string(after) != orig {
+		t.Fatalf("target was modified despite unrecognized syntax: %q", string(after))
+	}
+}
+
+func TestCLIRefusesBackupCollisionsAndSymlinkBackup(t *testing.T) {
+	dir := t.TempDir()
+	bakTpl := filepath.Join(dir, ".env.bak")
+	tgt := filepath.Join(dir, ".env")
+	if err := os.WriteFile(bakTpl, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tgt, []byte("A=secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-target --backup must not overwrite template .env.bak.
+	code, _, errOut := runCLI([]string{"sync", "--backup", bakTpl, tgt}, "")
+	if code != ExitError || !strings.Contains(errOut, "backup path") {
+		t.Fatalf("expected backup collision error, got code=%d stderr=%q", code, errOut)
+	}
+
+	// CLI --backup merged with config must also detect collision against second target.
+	cfgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, "a.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "b.example"), []byte("B=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, ".envalign.json"), []byte(`{
+  "targets": [
+    {"template": "a.example", "target": ".env"},
+    {"template": "b.example", "target": ".env.bak"}
+  ]
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI([]string{"sync", "--dir", cfgDir, "--backup"}, "")
+	if code != ExitError || !strings.Contains(errOut, "backup collides") {
+		t.Fatalf("expected multi-target CLI backup collision error, got code=%d stderr=%q", code, errOut)
+	}
+
+	// Symlink backup target must be refused without replacing the symlink.
+	symDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(symDir, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symDir, ".env"), []byte("A=orig\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(symDir, "decoy.txt")
+	if err := os.WriteFile(decoy, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(symDir, ".env.bak")); err == nil {
+		code, _, errOut = runCLI([]string{"sync", "--dir", symDir, "--backup"}, "")
+		if code != ExitError || !strings.Contains(errOut, "symlink") {
+			t.Fatalf("expected symlink backup refusal, got code=%d stderr=%q", code, errOut)
+		}
+		gotDecoy, _ := os.ReadFile(decoy)
+		if string(gotDecoy) != "keep" {
+			t.Fatalf("symlink backup target was modified: %q", string(gotDecoy))
+		}
+	}
+}
+
+type hookReader struct {
+	onRead func()
+	r      io.Reader
+	fired  bool
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	if !h.fired && h.onRead != nil {
+		h.fired = true
+		h.onRead()
+	}
+	return h.r.Read(p)
+}
+
+func TestCLIInteractiveAbortsOnConcurrentTargetModificationAndCreation(t *testing.T) {
+	// Case 1: existing target modified while waiting for interactive input.
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tplPath, []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tgtPath, []byte("A=before\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"sync", "--dir", dir, "-i", "--backup"}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				_ = os.WriteFile(tgtPath, []byte("A=edited-concurrently\n"), 0o600)
+			},
+			r: strings.NewReader("interactive-b\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "changed while envalign was running") {
+		t.Fatalf("expected concurrent modification abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	got, _ := os.ReadFile(tgtPath)
+	if string(got) != "A=edited-concurrently\n" {
+		t.Fatalf("concurrent edit was overwritten: %q", string(got))
+	}
+	if _, err := os.Stat(tgtPath + ".bak"); !os.IsNotExist(err) {
+		t.Fatal("stale backup file should not be written when aborting")
+	}
+
+	// Case 2: target created concurrently while missing initially.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt2 := filepath.Join(dir2, ".env")
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"sync", "--dir", dir2, "-i"}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				_ = os.WriteFile(tgt2, []byte("A=created-elsewhere\n"), 0o600)
+			},
+			r: strings.NewReader("interactive-a\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "was created while envalign was running") {
+		t.Fatalf("expected concurrent creation abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	got2, _ := os.ReadFile(tgt2)
+	if string(got2) != "A=created-elsewhere\n" {
+		t.Fatalf("concurrently created target was overwritten: %q", string(got2))
+	}
+}
+
+func TestCLIInteractiveAbortsOnPrematureEOF(t *testing.T) {
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tplPath, []byte("FIRST=def1\nSECOND=def2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty stdin must abort without creating .env.
+	code, _, errOut := runCLI([]string{"sync", "--dir", dir, "-i"}, "")
+	if code != ExitError || !strings.Contains(errOut, "unexpected EOF") {
+		t.Fatalf("expected EOF error on empty stdin, got code=%d stderr=%q", code, errOut)
+	}
+	if _, err := os.Stat(tgtPath); !os.IsNotExist(err) {
+		t.Fatal("target should not be created after empty-stdin EOF")
+	}
+
+	// Only 1 line provided for 2 keys must also abort without writing.
+	code, _, errOut = runCLI([]string{"sync", "--dir", dir, "-i"}, "only-first\n")
+	if code != ExitError || !strings.Contains(errOut, "unexpected EOF while prompting for SECOND") {
+		t.Fatalf("expected EOF error for SECOND, got code=%d stderr=%q", code, errOut)
+	}
+	if _, err := os.Stat(tgtPath); !os.IsNotExist(err) {
+		t.Fatal("target should not be created after partial-stdin EOF")
+	}
+}
+
+func TestCLIBackupUsesRestrictivePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode check not applicable on Windows")
+	}
+	dir := t.TempDir()
+	tplPath := filepath.Join(dir, ".env.example")
+	tgtPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tplPath, []byte("A=1\nB=2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tgtPath, []byte("A=secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tgtPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, errOut := runCLI([]string{"sync", "--dir", dir, "--backup"}, "")
+	if code != ExitOK {
+		t.Fatalf("sync --backup failed: code=%d stderr=%q", code, errOut)
+	}
+	bakInfo, err := os.Stat(tgtPath + ".bak")
+	if err != nil {
+		t.Fatalf("stat backup: %v", err)
+	}
+	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup mode=%#o, want 0600", perm)
 	}
 }
 

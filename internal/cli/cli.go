@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/17-sss/envalign"
@@ -95,8 +96,14 @@ func Run(args []string, streams IO) int {
 }
 
 func runSyncOrCheck(opts cliOptions, streams IO) int {
-	jobs, fromConfig, err := buildTargetJobs(opts)
+	jobs, configPath, err := buildTargetJobs(opts)
 	if err != nil {
+		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+		return ExitError
+	}
+	fromConfig := configPath != ""
+
+	if err := validateJobPaths(jobs, configPath, opts.command == "check"); err != nil {
 		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
 	}
@@ -128,6 +135,15 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			targetDoc, err = dotenv.Parse(targetRaw)
 			if err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: parse target %s: %v\n", job.paths.Target, err)
+				return ExitError
+			}
+			if unknownLines := targetDoc.UnknownLines(); len(unknownLines) > 0 {
+				fmt.Fprintf(
+					streams.Stderr,
+					"envalign: target %s contains unrecognized syntax on line(s) %s; fix or comment out those lines before syncing\n",
+					job.paths.Target,
+					formatLineNumbers(unknownLines),
+				)
 				return ExitError
 			}
 		}
@@ -226,6 +242,23 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		return ExitOK
 	}
 
+	// Verify all target snapshots are still intact before writing any file.
+	for _, p := range prepared {
+		if !p.res.Changed {
+			continue
+		}
+		if err := verifyTargetSnapshot(p.job.paths.Target, p.job.paths.TargetExists, p.targetRaw); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+		if p.job.backup && p.job.paths.TargetExists {
+			if err := rejectSymlink(p.job.paths.Target + ".bak"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+		}
+	}
+
 	updatedCount := 0
 	for _, p := range prepared {
 		if !p.res.Changed {
@@ -233,10 +266,15 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			continue
 		}
 
+		if err := verifyTargetSnapshot(p.job.paths.Target, p.job.paths.TargetExists, p.targetRaw); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+
 		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(backupPath, p.targetRaw, mode); err != nil {
+			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
 				return ExitError
 			}
@@ -263,19 +301,21 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	return ExitOK
 }
 
-func buildTargetJobs(opts cliOptions) ([]targetJob, bool, error) {
+func buildTargetJobs(opts cliOptions) ([]targetJob, string, error) {
 	if opts.configPath != "" {
 		resolvedConfig := cfgpkg.ResolvePath(opts.dir, opts.configPath)
-		return loadConfigJobs(resolvedConfig, opts)
+		jobs, err := loadConfigJobs(resolvedConfig, opts)
+		return jobs, resolvedConfig, err
 	}
 
 	if opts.template == "" && opts.target == "" {
 		discovered, found, err := cfgpkg.Discover(opts.dir)
 		if err != nil {
-			return nil, false, err
+			return nil, "", err
 		}
 		if found {
-			return loadConfigJobs(discovered, opts)
+			jobs, err := loadConfigJobs(discovered, opts)
+			return jobs, discovered, err
 		}
 	}
 
@@ -285,7 +325,7 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, bool, error) {
 		Target:   opts.target,
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 
 	return []targetJob{
@@ -296,13 +336,13 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, bool, error) {
 			prune:         opts.prune,
 			backup:        opts.backup,
 		},
-	}, false, nil
+	}, "", nil
 }
 
-func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, bool, error) {
+func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, error) {
 	loaded, err := cfgpkg.Load(configPath)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	jobs := make([]targetJob, 0, len(loaded.Targets))
 	for _, t := range loaded.Targets {
@@ -315,14 +355,43 @@ func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, bool, erro
 			backup:        opts.backup || t.Backup,
 		})
 	}
-	return jobs, true, nil
+	return jobs, nil
+}
+
+func validateJobPaths(jobs []targetJob, configPath string, isCheck bool) error {
+	items := make([]resolve.PathItem, len(jobs))
+	for i, job := range jobs {
+		label := fmt.Sprintf("target #%d", i+1)
+		if job.name != "" {
+			label = fmt.Sprintf("target #%d (%q)", i+1, job.name)
+		}
+		backup := ""
+		if !isCheck && job.backup {
+			backup = job.paths.Target + ".bak"
+		}
+		items[i] = resolve.PathItem{
+			Label:    label,
+			Template: job.paths.Template,
+			Target:   job.paths.Target,
+			Backup:   backup,
+		}
+	}
+	return resolve.CheckPathConflicts(items, configPath)
+}
+
+func formatLineNumbers(lines []int) string {
+	parts := make([]string, len(lines))
+	for i, n := range lines {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func promptAddedKeys(reader *bufio.Reader, templateDoc *dotenv.Document, added []envsync.KeyChange, out io.Writer) (map[string]string, error) {
 	defaults := templateDoc.ActiveAssignments()
 	overrides := make(map[string]string)
 
-	for _, item := range added {
+	for idx, item := range added {
 		defVal := defaults[item.Key].Value
 		if defVal != "" {
 			fmt.Fprintf(out, "%s [default: %s]: ", item.Key, defVal)
@@ -331,15 +400,23 @@ func promptAddedKeys(reader *bufio.Reader, templateDoc *dotenv.Document, added [
 		}
 
 		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				trimmed := strings.TrimRight(line, "\r\n")
+				if trimmed == "" {
+					return nil, fmt.Errorf("unexpected EOF while prompting for %s", item.Key)
+				}
+				overrides[item.Key] = trimmed
+				if idx+1 < len(added) {
+					return nil, fmt.Errorf("unexpected EOF while prompting for %s", added[idx+1].Key)
+				}
+				break
+			}
 			return nil, err
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if line != "" {
-			overrides[item.Key] = line
-		}
-		if errors.Is(err, io.EOF) {
-			break
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed != "" {
+			overrides[item.Key] = trimmed
 		}
 	}
 

@@ -116,6 +116,7 @@ func Load(configPath string) (*Loaded, error) {
 	configDir := filepath.Dir(configPath)
 	seenNames := make(map[string]int)
 	resolved := make([]ResolvedTarget, 0, len(raw.Targets))
+	pathItems := make([]resolve.PathItem, 0, len(raw.Targets))
 
 	for i, entry := range raw.Targets {
 		name := strings.TrimSpace(entry.Name)
@@ -141,20 +142,10 @@ func Load(configPath string) (*Loaded, error) {
 			return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)
 		}
 
-		for j, prev := range resolved {
-			same, err := resolve.SamePath(prev.Paths.Target, paths.Target)
-			if err != nil {
-				return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)
-			}
-			if same {
-				return nil, fmt.Errorf(
-					"config %s: %s and %s resolve to the same target file: %s",
-					configPath,
-					formatEntryLabel(j, prev.Name),
-					label,
-					paths.Target,
-				)
-			}
+		backup := boolOr(entry.Backup, raw.Backup)
+		backupPath := ""
+		if backup {
+			backupPath = paths.Target + ".bak"
 		}
 
 		resolved = append(resolved, ResolvedTarget{
@@ -163,8 +154,18 @@ func Load(configPath string) (*Loaded, error) {
 			Strict:        boolOr(entry.Strict, raw.Strict),
 			DisallowEmpty: boolOr(entry.DisallowEmpty, raw.DisallowEmpty),
 			Prune:         boolOr(entry.Prune, raw.Prune),
-			Backup:        boolOr(entry.Backup, raw.Backup),
+			Backup:        backup,
 		})
+		pathItems = append(pathItems, resolve.PathItem{
+			Label:    label,
+			Template: paths.Template,
+			Target:   paths.Target,
+			Backup:   backupPath,
+		})
+	}
+
+	if err := resolve.CheckPathConflicts(pathItems, configPath); err != nil {
+		return nil, fmt.Errorf("config %s: %w", configPath, err)
 	}
 
 	return &Loaded{

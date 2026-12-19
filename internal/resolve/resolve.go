@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -34,6 +35,14 @@ type Paths struct {
 	Template     string
 	Target       string
 	TargetExists bool
+}
+
+// PathItem represents one target's input and output file paths for conflict validation.
+type PathItem struct {
+	Label    string
+	Template string
+	Target   string
+	Backup   string
 }
 
 // Resolve determines the template and target paths without guessing ambiguously.
@@ -66,6 +75,108 @@ func Resolve(opts Options) (Paths, error) {
 		Target:       targetPath,
 		TargetExists: targetExists,
 	}, nil
+}
+
+// CheckPathConflicts ensures read-only inputs (templates, config) and write destinations
+// (targets, backups) never collide within or across target jobs.
+func CheckPathConflicts(items []PathItem, configPath string) error {
+	for i, a := range items {
+		labelA := itemLabel(i, a.Label)
+		if same, err := SamePath(a.Template, a.Target); err != nil {
+			return err
+		} else if same {
+			return fmt.Errorf("%s: template and target refer to the same file: %s", labelA, a.Target)
+		}
+
+		if configPath != "" {
+			if same, err := SamePath(a.Target, configPath); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s: target collides with config file: %s", labelA, configPath)
+			}
+		}
+
+		if a.Backup != "" {
+			if same, err := SamePath(a.Backup, a.Template); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s: backup path %s collides with template %s", labelA, a.Backup, a.Template)
+			}
+			if same, err := SamePath(a.Backup, a.Target); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s: backup path %s collides with target %s", labelA, a.Backup, a.Target)
+			}
+			if configPath != "" {
+				if same, err := SamePath(a.Backup, configPath); err != nil {
+					return err
+				} else if same {
+					return fmt.Errorf("%s: backup path %s collides with config file %s", labelA, a.Backup, configPath)
+				}
+			}
+		}
+
+		for j := i + 1; j < len(items); j++ {
+			b := items[j]
+			labelB := itemLabel(j, b.Label)
+
+			if same, err := SamePath(a.Target, b.Target); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s and %s resolve to the same target file: %s", labelA, labelB, b.Target)
+			}
+			if same, err := SamePath(a.Target, b.Template); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s target collides with %s template: %s", labelA, labelB, a.Target)
+			}
+			if same, err := SamePath(a.Template, b.Target); err != nil {
+				return err
+			} else if same {
+				return fmt.Errorf("%s target collides with %s template: %s", labelB, labelA, b.Target)
+			}
+
+			if a.Backup != "" {
+				if same, err := SamePath(a.Backup, b.Target); err != nil {
+					return err
+				} else if same {
+					return fmt.Errorf("%s backup collides with %s target: %s", labelA, labelB, a.Backup)
+				}
+				if same, err := SamePath(a.Backup, b.Template); err != nil {
+					return err
+				} else if same {
+					return fmt.Errorf("%s backup collides with %s template: %s", labelA, labelB, a.Backup)
+				}
+				if b.Backup != "" {
+					if same, err := SamePath(a.Backup, b.Backup); err != nil {
+						return err
+					} else if same {
+						return fmt.Errorf("%s and %s resolve to the same backup file: %s", labelA, labelB, a.Backup)
+					}
+				}
+			}
+			if b.Backup != "" {
+				if same, err := SamePath(b.Backup, a.Target); err != nil {
+					return err
+				} else if same {
+					return fmt.Errorf("%s backup collides with %s target: %s", labelB, labelA, b.Backup)
+				}
+				if same, err := SamePath(b.Backup, a.Template); err != nil {
+					return err
+				} else if same {
+					return fmt.Errorf("%s backup collides with %s template: %s", labelB, labelA, b.Backup)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func itemLabel(index int, label string) string {
+	if label != "" {
+		return label
+	}
+	return fmt.Sprintf("target #%d", index+1)
 }
 
 func resolveTemplate(dir, explicit string) (string, error) {
@@ -113,12 +224,15 @@ func resolveTemplate(dir, explicit string) (string, error) {
 func resolveTarget(dir, explicit string) (string, bool, error) {
 	if explicit != "" {
 		p := joinIfRelative(dir, explicit)
-		info, err := os.Stat(p)
+		info, err := os.Lstat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return p, false, nil
 			}
 			return "", false, fmt.Errorf("stat target %s: %w", p, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks (pass the resolved file path directly)", p)
 		}
 		if info.IsDir() {
 			return "", false, fmt.Errorf("target path is a directory: %s", p)
@@ -126,12 +240,23 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 		return p, true, nil
 	}
 
-	var found []string
+	type targetCandidate struct {
+		path      string
+		isSymlink bool
+	}
+	var found []targetCandidate
 	for _, name := range TargetCandidates {
 		p := filepath.Join(dir, name)
-		info, err := os.Stat(p)
-		if err == nil && !info.IsDir() {
-			found = append(found, p)
+		info, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			found = append(found, targetCandidate{path: p, isSymlink: true})
+			continue
+		}
+		if !info.IsDir() {
+			found = append(found, targetCandidate{path: p})
 		}
 	}
 
@@ -139,11 +264,18 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 	case 0:
 		return filepath.Join(dir, ".env"), false, nil
 	case 1:
-		return found[0], true, nil
+		if found[0].isSymlink {
+			return "", false, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks (pass the resolved file path directly)", found[0].path)
+		}
+		return found[0].path, true, nil
 	default:
+		names := make([]string, len(found))
+		for i, c := range found {
+			names[i] = c.path
+		}
 		return "", false, fmt.Errorf(
 			"multiple target env files found (%s); specify --target <path> to choose one",
-			strings.Join(found, ", "),
+			strings.Join(names, ", "),
 		)
 	}
 }
@@ -155,23 +287,61 @@ func joinIfRelative(dir, path string) string {
 	return filepath.Join(dir, path)
 }
 
-// SamePath reports whether two paths refer to the same file (accounting for symlinks and relative paths).
+// SamePath reports whether two paths refer to the same file, accounting for symlinks,
+// symlinked ancestor directories of non-existent files, hard links, and relative paths.
 func SamePath(a, b string) (bool, error) {
-	absA, err := filepath.Abs(a)
+	canonA, err := canonicalizePath(a)
 	if err != nil {
 		return false, err
 	}
-	absB, err := filepath.Abs(b)
+	canonB, err := canonicalizePath(b)
 	if err != nil {
 		return false, err
 	}
-	if absA == absB {
+	if canonA == canonB {
 		return true, nil
 	}
-	infoA, errA := os.Stat(absA)
-	infoB, errB := os.Stat(absB)
+	if (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && strings.EqualFold(canonA, canonB) {
+		return true, nil
+	}
+	infoA, errA := os.Stat(canonA)
+	infoB, errB := os.Stat(canonB)
 	if errA == nil && errB == nil {
 		return os.SameFile(infoA, infoB), nil
 	}
 	return false, nil
+}
+
+func canonicalizePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					resolved = cur
+				} else if pRes, pErr := filepath.EvalSymlinks(parent); pErr == nil {
+					resolved = filepath.Join(pRes, filepath.Base(cur))
+				} else {
+					resolved = cur
+				}
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
