@@ -207,3 +207,18 @@ func TestDiscoverReturnsFalseWhenAbsent(t *testing.T) {
 		t.Fatalf("Discover got (%q, %v, %v), want (\"\", false, nil)", path, found, err)
 	}
 }
+
+func TestDiscoverAndLoadRejectDanglingConfigSymlink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, DefaultFileName)
+	if err := os.Symlink(filepath.Join(dir, "missing-shared.json"), link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	if _, found, err := Discover(dir); err == nil || found || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Fatalf("expected dangling symlink error from Discover, got found=%v err=%v", found, err)
+	}
+	if _, err := Load(link); err == nil || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Fatalf("expected dangling symlink error from Load, got err=%v", err)
+	}
+}

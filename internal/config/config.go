@@ -79,17 +79,29 @@ type Loaded struct {
 }
 
 // Discover checks whether DefaultFileName exists in dir.
+// A dangling symlink at DefaultFileName returns an error instead of falling back to auto-discovery.
 func Discover(dir string) (string, bool, error) {
 	if dir == "" {
 		dir = "."
 	}
-	p := filepath.Join(dir, DefaultFileName)
-	info, err := os.Stat(p)
+	resolvedDir, err := resolve.ResolvePath("", dir)
+	if err != nil {
+		return "", false, err
+	}
+	p := filepath.Join(resolvedDir, DefaultFileName)
+	linfo, err := os.Lstat(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("stat config %s: %w", p, err)
+	}
+	info := linfo
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(p)
+		if err != nil {
+			return "", false, fmt.Errorf("config symlink %s cannot be resolved: %w", p, err)
+		}
 	}
 	if info.IsDir() {
 		return "", false, fmt.Errorf("config path is a directory: %s", p)
@@ -100,22 +112,33 @@ func Discover(dir string) (string, bool, error) {
 	return p, true, nil
 }
 
-// ResolvePath resolves an explicit config path against dir when relative.
-func ResolvePath(dir, explicit string) string {
-	if filepath.IsAbs(explicit) || dir == "" || dir == "." {
-		return filepath.Clean(explicit)
-	}
-	return filepath.Join(dir, explicit)
+// ResolvePath resolves an explicit config path against dir without collapsing
+// ".." segments across symlinks.
+func ResolvePath(dir, explicit string) (string, error) {
+	return resolve.ResolvePath(dir, explicit)
 }
 
 // Load reads, validates, and resolves all targets declared in configPath.
 func Load(configPath string) (*Loaded, error) {
-	info, err := os.Stat(configPath)
+	resolvedConfigPath, err := resolve.ResolvePath("", configPath)
+	if err != nil {
+		return nil, err
+	}
+	configPath = resolvedConfigPath
+
+	linfo, err := os.Lstat(configPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("config file not found: %s", configPath)
 		}
 		return nil, fmt.Errorf("stat config %s: %w", configPath, err)
+	}
+	info := linfo
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(configPath)
+		if err != nil {
+			return nil, fmt.Errorf("config symlink %s cannot be resolved: %w", configPath, err)
+		}
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("config path is a directory: %s", configPath)
@@ -163,7 +186,11 @@ func Load(configPath string) (*Loaded, error) {
 
 		entryDir := configDir
 		if entry.Dir.set {
-			entryDir = joinIfRelative(configDir, entry.Dir.value)
+			var err error
+			entryDir, err = resolve.ResolvePath(configDir, entry.Dir.value)
+			if err != nil {
+				return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)
+			}
 		}
 
 		paths, err := resolve.Resolve(resolve.Options{
@@ -212,13 +239,6 @@ func formatEntryLabel(index int, name string) string {
 		return fmt.Sprintf("target #%d (%q)", index+1, name)
 	}
 	return fmt.Sprintf("target #%d", index+1)
-}
-
-func joinIfRelative(base, path string) string {
-	if filepath.IsAbs(path) || base == "" || base == "." {
-		return filepath.Clean(path)
-	}
-	return filepath.Join(base, path)
 }
 
 func boolOr(primary, fallback *bool) bool {

@@ -51,6 +51,13 @@ func Resolve(opts Options) (Paths, error) {
 	if dir == "" {
 		dir = "."
 	}
+	if hasParentTraversal(dir) {
+		resolvedDir, err := ResolvePath("", dir)
+		if err != nil {
+			return Paths{}, err
+		}
+		dir = resolvedDir
+	}
 
 	templatePath, err := resolveTemplate(dir, opts.Template)
 	if err != nil {
@@ -181,7 +188,10 @@ func itemLabel(index int, label string) string {
 
 func resolveTemplate(dir, explicit string) (string, error) {
 	if explicit != "" {
-		p := joinIfRelative(dir, explicit)
+		p, err := ResolvePath(dir, explicit)
+		if err != nil {
+			return "", err
+		}
 		info, err := os.Stat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -247,7 +257,10 @@ func resolveTemplate(dir, explicit string) (string, error) {
 
 func resolveTarget(dir, explicit string) (string, bool, error) {
 	if explicit != "" {
-		p := joinIfRelative(dir, explicit)
+		p, err := ResolvePath(dir, explicit)
+		if err != nil {
+			return "", false, err
+		}
 		info, err := os.Lstat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -353,11 +366,98 @@ func ensureParentDirExists(targetPath string) error {
 	return nil
 }
 
+// ResolvePath combines base and raw without allowing lexical cleaning to
+// collapse ".." segments across symlink components.
+func ResolvePath(base, raw string) (string, error) {
+	if !hasParentTraversal(base) && !hasParentTraversal(raw) {
+		return joinIfRelative(base, raw), nil
+	}
+	return resolveTraversalPath(base, raw)
+}
+
 func joinIfRelative(dir, path string) string {
 	if filepath.IsAbs(path) || dir == "." || dir == "" {
 		return filepath.Clean(path)
 	}
 	return filepath.Join(dir, path)
+}
+
+func hasParentTraversal(p string) bool {
+	for _, seg := range splitPathSegments(p) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func splitPathSegments(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == os.PathSeparator
+	})
+}
+
+func resolveTraversalPath(base, raw string) (string, error) {
+	var cur string
+	var rest string
+	if raw == "" {
+		raw = base
+		base = ""
+	}
+
+	if filepath.IsAbs(raw) {
+		vol := filepath.VolumeName(raw)
+		cur = vol + string(os.PathSeparator)
+		rest = raw[len(vol):]
+	} else {
+		if base == "" || base == "." {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			cur = wd
+		} else if hasParentTraversal(base) {
+			resolvedBase, err := resolveTraversalPath("", base)
+			if err != nil {
+				return "", err
+			}
+			cur = resolvedBase
+		} else {
+			absBase, err := filepath.Abs(base)
+			if err != nil {
+				return "", err
+			}
+			cur = absBase
+		}
+		rest = raw
+	}
+
+	for _, seg := range splitPathSegments(rest) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if _, err := os.Lstat(cur); err != nil {
+				return "", fmt.Errorf("cannot traverse '..' through %s: %w", cur, err)
+			}
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", fmt.Errorf("cannot traverse '..' through %s: %w", cur, err)
+			}
+			resolvedInfo, err := os.Stat(resolved)
+			if err != nil {
+				return "", fmt.Errorf("cannot traverse '..' through %s: %w", cur, err)
+			}
+			if !resolvedInfo.IsDir() {
+				return "", fmt.Errorf("cannot traverse '..' through non-directory %s", cur)
+			}
+			cur = filepath.Dir(resolved)
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+	}
+
+	return filepath.Clean(cur), nil
 }
 
 // SamePath reports whether two paths refer to the same file, accounting for symlinks,
@@ -386,6 +486,13 @@ func SamePath(a, b string) (bool, error) {
 }
 
 func canonicalizePath(p string) (string, error) {
+	if hasParentTraversal(p) {
+		resolved, err := resolveTraversalPath("", p)
+		if err != nil {
+			return "", err
+		}
+		p = resolved
+	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err

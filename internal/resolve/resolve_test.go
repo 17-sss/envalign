@@ -210,3 +210,45 @@ func TestResolveAutoDetectRejectsDotEnvDirectory(t *testing.T) {
 		t.Fatalf("expected directory target error, got: %v", err)
 	}
 }
+
+func TestResolvePathFollowsSymlinkBeforeParentTraversal(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	otherDir := filepath.Join(root, "other")
+	otherChild := filepath.Join(otherDir, "child")
+	for _, d := range []string{workDir, otherChild} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch(t, workDir, ".env.example")
+	touch(t, workDir, ".env")
+	realTarget := touch(t, otherDir, ".env")
+
+	linkPath := filepath.Join(workDir, "link")
+	if err := os.Symlink(otherChild, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	paths, err := Resolve(Options{
+		Dir:      workDir,
+		Template: ".env.example",
+		Target:   "link/../.env",
+	})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	sameReal, err := SamePath(paths.Target, realTarget)
+	if err != nil || !sameReal {
+		t.Fatalf("expected target %q to resolve to %q (same=%v err=%v)", paths.Target, realTarget, sameReal, err)
+	}
+	sameLocal, err := SamePath(paths.Target, filepath.Join(workDir, ".env"))
+	if err != nil || sameLocal {
+		t.Fatalf("target %q must not collapse lexically to workDir/.env", paths.Target)
+	}
+
+	// Traversing ".." through a regular file must fail.
+	if _, err := ResolvePath(workDir, ".env/../.env.example"); err == nil || !strings.Contains(err.Error(), "non-directory") {
+		t.Fatalf("expected non-directory traversal error, got: %v", err)
+	}
+}
