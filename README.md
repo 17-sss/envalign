@@ -6,16 +6,17 @@ Envalign is a Go CLI that synchronizes and checks gitignored local env files (su
 
 - **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template are kept under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`.
 - **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
-- **No secret echo**: Summary, `--dry-run`, and `check` output print key names and counts only—never existing local secret values.
+- **No secret echo**: Summary, `--dry-run`, `--diff`, and `check` output never print existing local secret values—masked diffs replace local values with `<preserved>` or `<redacted>`.
+- **Monorepo ready**: Configure multiple template/target pairs in `.envalign.json` and sync or check all of them in a single command.
 
 ## Installation
 
-Choose the option that fits your environment (once published publicly, npm and `go install` require no local build):
+Choose the option that fits your environment:
 
 - **npm / npx** (Node.js 18+; installs the `envalign` CLI by downloading the prebuilt binary for macOS/Linux/Windows `amd64`/`arm64` from GitHub Releases and verifying `SHA256SUMS`):
 
   ```sh
-  npx envalign-cli --dry-run
+  npx envalign-cli --dry-run --diff
   npm install -g envalign-cli
   ```
 
@@ -33,11 +34,9 @@ Choose the option that fits your environment (once published publicly, npm and `
 
 ## Sync your first env file
 
-From the repository root, build the binary (or substitute `envalign` if installed globally) and run a disposable example.
+Run a disposable example with an installed `envalign` binary (or build locally with `go build -o ./bin/envalign ./cmd/envalign` and substitute `./bin/envalign`):
 
 ```sh
-go build -o ./bin/envalign ./cmd/envalign
-
 tmp=$(mktemp -d)
 cat <<'EOF' > "$tmp/.env.example"
 # --- Server ---
@@ -52,11 +51,11 @@ REDIS_URL=redis://127.0.0.1:6379
 OLD_SECRET=keep-me
 EOF
 
-./bin/envalign --dir "$tmp" --dry-run
-./bin/envalign --dir "$tmp" --backup
+envalign --dir "$tmp" --dry-run --diff
+envalign --dir "$tmp" --backup
 ```
 
-`--dry-run` leaves files untouched and reports that `NEW_FLAG` would be added and `OLD_SECRET` would be kept in the extra section. Running with `--backup` saves the original file to `$tmp/.env.bak` and atomically updates `$tmp/.env`:
+`--dry-run --diff` leaves files untouched and prints a masked unified diff (`PORT=<preserved> # local dev port`, `+NEW_FLAG=false`, `OLD_SECRET=<preserved>`) without revealing local values. Running with `--backup` saves the original file to `$tmp/.env.bak` and atomically updates `$tmp/.env`:
 
 - `PORT` keeps `8080` and inherits the template inline comment (`# local dev port`).
 - `NEW_FLAG=false` is inserted at its template position.
@@ -67,41 +66,75 @@ Remove the temporary directory when done (`rm -rf "$tmp"`).
 
 ## File auto-detection and flags
 
-When template and target paths are omitted, Envalign checks `--dir` (default `.`) for:
+When template and target paths are omitted, Envalign first checks for `.envalign.json` in `--dir` (default `.`). If no config file is present, it searches `--dir` for:
 
 - **Templates**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
 - **Targets**: `.env`, `.env.local` (defaults to `.env` when neither exists)
 
-If more than one candidate matches, Envalign exits with an error instead of guessing. Pass explicit positional paths (`<template> <target>`) or `-t`/`-o`:
+If more than one candidate matches, Envalign exits with an error instead of guessing. Pass explicit positional paths (`<template> <target>`) or `-t`/`-o` (explicit paths also bypass an auto-discovered `.envalign.json`):
 
 ```sh
-./bin/envalign .env.template .env.local
-./bin/envalign sync --template .env.sample --target .env.local --backup
+envalign .env.template .env.local
+envalign sync --template .env.sample --target .env.local --backup
 ```
 
 | Flag | Description |
 | --- | --- |
+| `--config <path>` | Multi-target JSON config path (auto-detects `.envalign.json` in `--dir`) |
 | `-t, --template <path>` | Template env file path |
 | `-o, --target <path>` | Target local env file path |
 | `-d, --dir <path>` | Working directory for resolution and auto-detection (default `.`) |
 | `-n, --dry-run` | Preview changes without modifying files |
+| `--diff` | With `--dry-run` or `check`, print a masked unified diff (`<preserved>`/`<redacted>`) |
 | `-c, --check` | Check sync status without modifying files (same as `envalign check`) |
 | `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
+| `--disallow-empty` | With `check`/`--check`, also fail (exit code `1`) when a present template key has an empty value |
 | `--prune` | Remove target-only keys instead of preserving them in the extra section |
 | `-b, --backup` | Write `<target>.bak` before overwriting an existing target |
 | `-i, --interactive` | Prompt on stdin for values of newly added keys |
 | `-v, --version` | Print embedded `VERSION` (same as `envalign version`) |
 
+## Multi-file / monorepo configuration (`.envalign.json`)
+
+Place a `.envalign.json` file at your repository root (or pass `--config <path>`) to manage multiple env pairs in one command. Relative paths are resolved from the config file's directory, and top-level options (`strict`, `disallowEmpty`, `prune`, `backup`) act as defaults that each target or CLI flag can override:
+
+```json
+{
+  "backup": true,
+  "targets": [
+    {
+      "name": "web",
+      "template": "apps/web/.env.example",
+      "target": "apps/web/.env.local"
+    },
+    {
+      "name": "api",
+      "dir": "apps/api",
+      "strict": true,
+      "disallowEmpty": true
+    }
+  ]
+}
+```
+
+```sh
+envalign check
+envalign --dry-run --diff
+envalign sync
+```
+
+All configured targets are validated and parsed before any file is written, and duplicate resolved target paths are rejected.
+
 ## Git hooks and CI (`check`)
 
-`envalign check` exits `0` when in sync, `1` when required keys or the target file are missing (or extra keys exist under `--strict`), and `2` on usage, parse, or I/O errors. Wire it directly into `lefthook`, `husky`, or CI:
+`envalign check` exits `0` when in sync, `1` when required keys or the target file are missing (or extra keys under `--strict`, or empty values under `--disallow-empty`), and `2` on usage, config, parse, or I/O errors. Wire it directly into `lefthook`, `husky`, or CI:
 
 ```yaml
 # lefthook.yml
 post-merge:
   commands:
     envalign:
-      run: envalign check
+      run: envalign check --disallow-empty
 ```
 
 ## Local verification

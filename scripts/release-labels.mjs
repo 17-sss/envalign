@@ -3,9 +3,7 @@ import {GitHubApiClient, collectPaginated} from './github-api.mjs';
 import {RELEASE_LABELS} from './release-versioning.mjs';
 
 const marker = '[managed:envalign-release:v1]';
-const legacyMarkers = ['[managed:envkeep-release:v1]'];
-const isManaged = (description) =>
-  typeof description === 'string' && [marker, ...legacyMarkers].some((prefix) => description.startsWith(prefix));
+const isManaged = (description) => typeof description === 'string' && description.startsWith(marker);
 const client = new GitHubApiClient({repositoryRoot: fileURLToPath(new URL('..', import.meta.url))});
 client.verifyRepository();
 const existing = await collectPaginated((page, perPage) => client.listLabels(page, perPage));

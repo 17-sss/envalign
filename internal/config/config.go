@@ -1,0 +1,198 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/17-sss/envalign/internal/resolve"
+)
+
+// DefaultFileName is the configuration file auto-detected in the working directory.
+const DefaultFileName = ".envalign.json"
+
+// File represents the on-disk JSON schema for .envalign.json.
+type File struct {
+	Schema        string   `json:"$schema,omitempty"`
+	Strict        *bool    `json:"strict,omitempty"`
+	DisallowEmpty *bool    `json:"disallowEmpty,omitempty"`
+	Prune         *bool    `json:"prune,omitempty"`
+	Backup        *bool    `json:"backup,omitempty"`
+	Targets       []Target `json:"targets"`
+}
+
+// Target configures a single template-to-target env pair inside .envalign.json.
+type Target struct {
+	Name          string `json:"name,omitempty"`
+	Dir           string `json:"dir,omitempty"`
+	Template      string `json:"template,omitempty"`
+	Target        string `json:"target,omitempty"`
+	Strict        *bool  `json:"strict,omitempty"`
+	DisallowEmpty *bool  `json:"disallowEmpty,omitempty"`
+	Prune         *bool  `json:"prune,omitempty"`
+	Backup        *bool  `json:"backup,omitempty"`
+}
+
+// ResolvedTarget holds resolved paths and merged default options for one config entry.
+type ResolvedTarget struct {
+	Name          string
+	Paths         resolve.Paths
+	Strict        bool
+	DisallowEmpty bool
+	Prune         bool
+	Backup        bool
+}
+
+// Loaded holds the resolved targets parsed from a configuration file.
+type Loaded struct {
+	Path    string
+	Targets []ResolvedTarget
+}
+
+// Discover checks whether DefaultFileName exists in dir.
+func Discover(dir string) (string, bool, error) {
+	if dir == "" {
+		dir = "."
+	}
+	p := filepath.Join(dir, DefaultFileName)
+	info, err := os.Stat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("stat config %s: %w", p, err)
+	}
+	if info.IsDir() {
+		return "", false, fmt.Errorf("config path is a directory: %s", p)
+	}
+	return p, true, nil
+}
+
+// ResolvePath resolves an explicit config path against dir when relative.
+func ResolvePath(dir, explicit string) string {
+	if filepath.IsAbs(explicit) || dir == "" || dir == "." {
+		return filepath.Clean(explicit)
+	}
+	return filepath.Join(dir, explicit)
+}
+
+// Load reads, validates, and resolves all targets declared in configPath.
+func Load(configPath string) (*Loaded, error) {
+	info, err := os.Stat(configPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("config file not found: %s", configPath)
+		}
+		return nil, fmt.Errorf("stat config %s: %w", configPath, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("config path is a directory: %s", configPath)
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", configPath, err)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var raw File
+	if err := dec.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", configPath, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("parse config %s: unexpected trailing content after JSON object", configPath)
+	}
+	if len(raw.Targets) == 0 {
+		return nil, fmt.Errorf("config %s must define at least one entry in \"targets\"", configPath)
+	}
+
+	configDir := filepath.Dir(configPath)
+	seenNames := make(map[string]int)
+	resolved := make([]ResolvedTarget, 0, len(raw.Targets))
+
+	for i, entry := range raw.Targets {
+		name := strings.TrimSpace(entry.Name)
+		label := formatEntryLabel(i, name)
+		if name != "" {
+			if prev, dup := seenNames[name]; dup {
+				return nil, fmt.Errorf("config %s: duplicate target name %q (targets #%d and #%d)", configPath, name, prev+1, i+1)
+			}
+			seenNames[name] = i
+		}
+
+		entryDir := configDir
+		if entry.Dir != "" {
+			entryDir = joinIfRelative(configDir, entry.Dir)
+		}
+
+		paths, err := resolve.Resolve(resolve.Options{
+			Dir:      entryDir,
+			Template: entry.Template,
+			Target:   entry.Target,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)
+		}
+
+		for j, prev := range resolved {
+			same, err := resolve.SamePath(prev.Paths.Target, paths.Target)
+			if err != nil {
+				return nil, fmt.Errorf("config %s %s: %w", configPath, label, err)
+			}
+			if same {
+				return nil, fmt.Errorf(
+					"config %s: %s and %s resolve to the same target file: %s",
+					configPath,
+					formatEntryLabel(j, prev.Name),
+					label,
+					paths.Target,
+				)
+			}
+		}
+
+		resolved = append(resolved, ResolvedTarget{
+			Name:          name,
+			Paths:         paths,
+			Strict:        boolOr(entry.Strict, raw.Strict),
+			DisallowEmpty: boolOr(entry.DisallowEmpty, raw.DisallowEmpty),
+			Prune:         boolOr(entry.Prune, raw.Prune),
+			Backup:        boolOr(entry.Backup, raw.Backup),
+		})
+	}
+
+	return &Loaded{
+		Path:    configPath,
+		Targets: resolved,
+	}, nil
+}
+
+func formatEntryLabel(index int, name string) string {
+	if name != "" {
+		return fmt.Sprintf("target #%d (%q)", index+1, name)
+	}
+	return fmt.Sprintf("target #%d", index+1)
+}
+
+func joinIfRelative(base, path string) string {
+	if filepath.IsAbs(path) || base == "" || base == "." {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(base, path)
+}
+
+func boolOr(primary, fallback *bool) bool {
+	if primary != nil {
+		return *primary
+	}
+	if fallback != nil {
+		return *fallback
+	}
+	return false
+}

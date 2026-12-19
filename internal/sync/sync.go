@@ -16,6 +16,12 @@ type Options struct {
 	Overrides map[string]string
 }
 
+// CheckOptions configures check-mode pass/fail rules.
+type CheckOptions struct {
+	Strict        bool
+	DisallowEmpty bool
+}
+
 // KeyChange records the sync disposition for a single environment key.
 type KeyChange struct {
 	Key         string
@@ -36,9 +42,19 @@ type Result struct {
 	TargetExists bool
 	Added        []KeyChange
 	Kept         []KeyChange
+	Empty        []KeyChange
 	Extra        []KeyChange
 	Pruned       []KeyChange
 	Warnings     []Warning
+
+	maskedBefore     []string
+	maskedAfter      []string
+	beforeTrailingNL bool
+	afterTrailingNL  bool
+	beforeHasBOM     bool
+	afterHasBOM      bool
+	beforeLineEnding string
+	afterLineEnding  string
 }
 
 // HasMissing reports whether any required template keys are absent from target
@@ -47,15 +63,23 @@ func (r *Result) HasMissing() bool {
 	return !r.TargetExists || len(r.Added) > 0
 }
 
-// InSync reports whether target satisfies the template check under the chosen strictness.
-func (r *Result) InSync(strict bool) bool {
+// Satisfies reports whether target passes check mode under the given options.
+func (r *Result) Satisfies(opts CheckOptions) bool {
 	if r.HasMissing() {
 		return false
 	}
-	if strict && (len(r.Extra) > 0 || len(r.Pruned) > 0) {
+	if opts.Strict && (len(r.Extra) > 0 || len(r.Pruned) > 0) {
+		return false
+	}
+	if opts.DisallowEmpty && len(r.Empty) > 0 {
 		return false
 	}
 	return true
+}
+
+// InSync reports whether target satisfies the template check under the chosen strictness.
+func (r *Result) InSync(strict bool) bool {
+	return r.Satisfies(CheckOptions{Strict: strict})
 }
 
 // Sync reconciles target against template while preserving template layout and existing target values.
@@ -89,6 +113,8 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 	recordedAdded := make(map[string]bool)
 	recordedKept := make(map[string]bool)
 
+	var maskedAfter []string
+
 	out := &dotenv.Document{
 		HasBOM:          template.HasBOM,
 		LineEnding:      template.LineEnding,
@@ -109,6 +135,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		switch entry.Kind {
 		case dotenv.KindBlank, dotenv.KindComment, dotenv.KindUnknown:
 			out.Entries = append(out.Entries, entry)
+			maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
 
 		case dotenv.KindAssignment:
 			if existing, ok := targetActive[entry.Key]; ok {
@@ -130,7 +157,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					existing.Quote,
 					inlineComment,
 				)
-				out.Entries = append(out.Entries, dotenv.Entry{
+				outEntry := dotenv.Entry{
 					Kind:          dotenv.KindAssignment,
 					Line:          entry.Line,
 					Raw:           rendered,
@@ -142,10 +169,16 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					Value:         existing.Value,
 					Quote:         existing.Quote,
 					InlineComment: inlineComment,
-				})
+				}
+				out.Entries = append(out.Entries, outEntry)
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask))
 				if !recordedKept[entry.Key] {
 					recordedKept[entry.Key] = true
-					res.Kept = append(res.Kept, KeyChange{Key: entry.Key, Line: entry.Line})
+					change := KeyChange{Key: entry.Key, Line: entry.Line}
+					res.Kept = append(res.Kept, change)
+					if existing.Value == "" {
+						res.Empty = append(res.Empty, change)
+					}
 				}
 				continue
 			}
@@ -162,7 +195,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					quote,
 					entry.InlineComment,
 				)
-				out.Entries = append(out.Entries, dotenv.Entry{
+				outEntry := dotenv.Entry{
 					Kind:          dotenv.KindAssignment,
 					Line:          entry.Line,
 					Raw:           rendered,
@@ -174,9 +207,12 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					Value:         overrideVal,
 					Quote:         quote,
 					InlineComment: entry.InlineComment,
-				})
+				}
+				out.Entries = append(out.Entries, outEntry)
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask))
 			} else {
 				out.Entries = append(out.Entries, entry)
+				maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
 			}
 			if !recordedAdded[entry.Key] {
 				recordedAdded[entry.Key] = true
@@ -205,7 +241,7 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					existing.Quote,
 					inlineComment,
 				)
-				out.Entries = append(out.Entries, dotenv.Entry{
+				outEntry := dotenv.Entry{
 					Kind:          dotenv.KindAssignment,
 					Line:          entry.Line,
 					Raw:           rendered,
@@ -217,15 +253,22 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					Value:         existing.Value,
 					Quote:         existing.Quote,
 					InlineComment: inlineComment,
-				})
+				}
+				out.Entries = append(out.Entries, outEntry)
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, PreservedValueMask))
 				if !recordedKept[entry.Key] {
 					recordedKept[entry.Key] = true
-					res.Kept = append(res.Kept, KeyChange{Key: entry.Key, Line: entry.Line, Uncommented: true})
+					change := KeyChange{Key: entry.Key, Line: entry.Line, Uncommented: true}
+					res.Kept = append(res.Kept, change)
+					if existing.Value == "" {
+						res.Empty = append(res.Empty, change)
+					}
 				}
 				continue
 			}
 
 			out.Entries = append(out.Entries, entry)
+			maskedAfter = appendDisplayLines(maskedAfter, entry.Raw)
 		}
 	}
 
@@ -245,13 +288,16 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 		} else {
 			if len(out.Entries) > 0 && out.Entries[len(out.Entries)-1].Kind != dotenv.KindBlank {
 				out.Entries = append(out.Entries, dotenv.Entry{Kind: dotenv.KindBlank, Raw: ""})
+				maskedAfter = appendDisplayLines(maskedAfter, "")
 			}
 			out.Entries = append(out.Entries, dotenv.Entry{
 				Kind: dotenv.KindComment,
 				Raw:  ExtraSectionHeader,
 			})
+			maskedAfter = appendDisplayLines(maskedAfter, ExtraSectionHeader)
 			for _, entry := range extras {
 				out.Entries = append(out.Entries, entry)
+				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(entry, PreservedValueMask))
 				res.Extra = append(res.Extra, KeyChange{Key: entry.Key, Line: entry.Line})
 			}
 		}
@@ -263,6 +309,18 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 	} else {
 		res.Changed = res.Output != target.Format()
 	}
+
+	res.maskedBefore = buildMaskedBefore(template, target, consumed, opts.Prune)
+	res.maskedAfter = maskedAfter
+	if target != nil {
+		res.beforeTrailingNL = target.TrailingNewline
+		res.beforeHasBOM = target.HasBOM
+		res.beforeLineEnding = target.LineEnding
+	}
+	res.afterTrailingNL = out.TrailingNewline
+	res.afterHasBOM = out.HasBOM
+	res.afterLineEnding = out.LineEnding
+
 	return res
 }
 
@@ -314,9 +372,22 @@ func FormatInteractiveValue(val string) (string, dotenv.QuoteStyle) {
 
 // FormatSummaryLine returns a compact key-count summary without echoing any secret values.
 func (r *Result) FormatSummaryLine() string {
+	return r.formatSummary(false)
+}
+
+// FormatCheckSummaryLine returns a compact key-count summary for check mode,
+// including empty-value counts when DisallowEmpty is enabled.
+func (r *Result) FormatCheckSummaryLine(opts CheckOptions) string {
+	return r.formatSummary(opts.DisallowEmpty)
+}
+
+func (r *Result) formatSummary(includeEmpty bool) string {
 	parts := []string{
 		fmt.Sprintf("added=%d", len(r.Added)),
 		fmt.Sprintf("kept=%d", len(r.Kept)),
+	}
+	if includeEmpty && len(r.Empty) > 0 {
+		parts = append(parts, fmt.Sprintf("empty=%d", len(r.Empty)))
 	}
 	if len(r.Extra) > 0 {
 		parts = append(parts, fmt.Sprintf("extra=%d", len(r.Extra)))
