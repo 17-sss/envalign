@@ -1347,6 +1347,242 @@ func TestCLIBackupDeletedOrModifiedBeforeTargetWriteAborts(t *testing.T) {
 	}
 }
 
+func TestVerifyBeforeTargetWriteChecksBackupFirstAndDetectsConcurrentTargetEdit(t *testing.T) {
+	// Part A: Verify exact check ordering for backup vs target publication.
+	dirOrder := t.TempDir()
+	tgtOrder := filepath.Join(dirOrder, ".env")
+	bakOrder := tgtOrder + ".bak"
+	if err := os.WriteFile(tgtOrder, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bakOrder, []byte("OLD=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := openTargetSnapshot(tgtOrder, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.close()
+
+	var order []string
+	t.Cleanup(func() { verifyEntryHook = nil })
+	verifyEntryHook = func(kind string) {
+		order = append(order, kind)
+	}
+	if err := verifyBeforeBackupWrite(snap); err != nil {
+		t.Fatalf("verifyBeforeBackupWrite failed: %v", err)
+	}
+	if strings.Join(order, ",") != "target,backup" {
+		t.Fatalf("verifyBeforeBackupWrite order = %v, want [target backup]", order)
+	}
+
+	order = nil
+	if err := verifyBeforeTargetWrite(snap); err != nil {
+		t.Fatalf("verifyBeforeTargetWrite failed: %v", err)
+	}
+	if strings.Join(order, ",") != "backup,target" {
+		t.Fatalf("verifyBeforeTargetWrite order = %v, want [backup target]", order)
+	}
+	verifyEntryHook = nil
+
+	// Part B: Full CLI sync --backup: editing target during the final backup
+	// verification right before target replacement must be detected and aborted.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt := filepath.Join(dir, ".env")
+	if err := os.WriteFile(tgt, []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	edited := false
+	armed := false
+	verifyEntryHook = func(kind string) {
+		if armed && !edited && kind == "backup" {
+			edited = true
+			// Atomically replace .env while backup verification just finished.
+			replacement := filepath.Join(dir, "concurrent-edit.tmp")
+			if wErr := os.WriteFile(replacement, []byte("A=keep\nEDITED_DURING_BACKUP_CHECK=1\n"), 0o600); wErr == nil {
+				_ = os.Rename(replacement, tgt)
+			}
+		}
+	}
+
+	var errBuf bytes.Buffer
+	out := &hookWriter{
+		trigger: "backup written",
+		onMatch: func() {
+			armed = true
+		},
+	}
+	code := Run([]string{"sync", "--dir", dir, "--backup"}, IO{
+		Stdin:  strings.NewReader(""),
+		Stdout: out,
+		Stderr: &errBuf,
+	})
+	if !edited {
+		t.Fatalf("expected target edit during final backup verification (code=%d stderr=%q)", code, errBuf.String())
+	}
+	if code != ExitError || !strings.Contains(errBuf.String(), "target") {
+		t.Fatalf("expected abort on target edit during backup check, got code=%d stderr=%q", code, errBuf.String())
+	}
+	got, _ := os.ReadFile(tgt)
+	if string(got) != "A=keep\nEDITED_DURING_BACKUP_CHECK=1\n" {
+		t.Fatalf("concurrent target edit during backup check was overwritten: %q", string(got))
+	}
+}
+
+func TestWriteAtomicAbortsWhenTempFileReplacedOrTamperedBeforePublish(t *testing.T) {
+	findTemp := func(t *testing.T, dir string) string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".envalign-") && strings.HasSuffix(entry.Name(), ".tmp") {
+				return filepath.Join(dir, entry.Name())
+			}
+		}
+		t.Fatal("expected temporary file in directory")
+		return ""
+	}
+
+	t.Run("replace_before_rename", func(t *testing.T) {
+		dir1 := t.TempDir()
+		tgt1 := filepath.Join(dir1, ".env")
+		if err := os.WriteFile(tgt1, []byte("ORIGINAL=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap1, err := openTargetSnapshot(tgt1, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap1.close()
+
+		var replacedTmp1 string
+		_, err = writeFileAtomic(snap1.dh, tgt1, "UPDATED=2\n", 0o600, func() error {
+			replacedTmp1 = findTemp(t, dir1)
+			decoy := filepath.Join(dir1, "decoy.tmp")
+			if wErr := os.WriteFile(decoy, []byte("OTHER=1\n"), 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			if rErr := os.Rename(decoy, replacedTmp1); rErr != nil {
+				if isExpectedOpenDirRenameBlock(rErr) {
+					t.Skipf("Windows prevented replacing open temp file: %v", rErr)
+				}
+				t.Fatal(rErr)
+			}
+			return verifyTargetSnapshot(snap1)
+		})
+		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "replaced") {
+			t.Fatalf("expected replaced temp file abort in writeFileAtomic, got: %v", err)
+		}
+		got1, _ := os.ReadFile(tgt1)
+		if string(got1) != "ORIGINAL=1\n" {
+			t.Fatalf("target was overwritten by replaced temp file: %q", string(got1))
+		}
+		gotDecoy1, err := os.ReadFile(replacedTmp1)
+		if err != nil || string(gotDecoy1) != "OTHER=1\n" {
+			t.Fatalf("cleanup should not delete unrelated replacement file at temp path: got=%q err=%v", string(gotDecoy1), err)
+		}
+	})
+
+	t.Run("replace_before_link", func(t *testing.T) {
+		dir2 := t.TempDir()
+		tgt2 := filepath.Join(dir2, ".env")
+		snap2, err := openTargetSnapshot(tgt2, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap2.close()
+
+		_, err = writeNewFileAtomic(snap2.dh, tgt2, "CREATED=1\n", 0o600, func() error {
+			tmpPath := findTemp(t, dir2)
+			decoy := filepath.Join(dir2, "decoy.tmp")
+			if wErr := os.WriteFile(decoy, []byte("OTHER=1\n"), 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			if rErr := os.Rename(decoy, tmpPath); rErr != nil {
+				if isExpectedOpenDirRenameBlock(rErr) {
+					t.Skipf("Windows prevented replacing open temp file: %v", rErr)
+				}
+				t.Fatal(rErr)
+			}
+			return verifyTargetSnapshot(snap2)
+		})
+		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "replaced") {
+			t.Fatalf("expected replaced temp file abort in writeNewFileAtomic, got: %v", err)
+		}
+		if _, statErr := os.Lstat(tgt2); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("target should not exist after replaced temp file abort: err=%v", statErr)
+		}
+	})
+
+	t.Run("chmod_before_publish", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX permission tampering check not applicable on Windows")
+		}
+		dir3 := t.TempDir()
+		tgt3 := filepath.Join(dir3, ".env")
+		if err := os.WriteFile(tgt3, []byte("ORIGINAL=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap3, err := openTargetSnapshot(tgt3, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap3.close()
+
+		_, err = writeFileAtomic(snap3.dh, tgt3, "UPDATED=2\n", 0o600, func() error {
+			tmpPath := findTemp(t, dir3)
+			if chErr := os.Chmod(tmpPath, 0o644); chErr != nil {
+				t.Fatal(chErr)
+			}
+			return verifyTargetSnapshot(snap3)
+		})
+		if err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "permissions changed") {
+			t.Fatalf("expected temp file permissions abort, got: %v", err)
+		}
+		got3, _ := os.ReadFile(tgt3)
+		if string(got3) != "ORIGINAL=1\n" {
+			t.Fatalf("target was overwritten despite temp file permission tamper: %q", string(got3))
+		}
+	})
+
+	t.Run("post_publish_verification", func(t *testing.T) {
+		dir4 := t.TempDir()
+		tgt4 := filepath.Join(dir4, ".env")
+		other4 := filepath.Join(dir4, "other.env")
+		if err := os.WriteFile(tgt4, []byte("EXPECTED=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(other4, []byte("EXPECTED=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dh4, err := openDirHandle(dir4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dh4.close()
+		otherInfo, err := dh4.lstatEntry("other.env")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyPublishedEntry(dh4, ".env", tgt4, "EXPECTED=1\n", otherInfo); err == nil || !strings.Contains(err.Error(), "identity") {
+			t.Fatalf("expected post-publish identity mismatch error, got: %v", err)
+		}
+		tgtInfo, err := dh4.lstatEntry(".env")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyPublishedEntry(dh4, ".env", tgt4, "DIFFERENT=2\n", tgtInfo); err == nil || !strings.Contains(err.Error(), "content") {
+			t.Fatalf("expected post-publish content mismatch error, got: %v", err)
+		}
+	})
+}
+
 func TestCLIVersionAndHelp(t *testing.T) {
 	code, out, _ := runCLI([]string{"version"}, "")
 	if code != ExitOK || !strings.HasPrefix(out, "envalign v") {

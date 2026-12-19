@@ -9,6 +9,11 @@ import (
 
 const backupFileMode os.FileMode = 0o600
 
+// verifyEntryHook is an optional test-only hook invoked inside
+// verifyEntrySnapshot to assert verification ordering and simulate concurrent
+// filesystem changes between checks.
+var verifyEntryHook func(kind string)
+
 type entrySnapshot struct {
 	existed  bool
 	raw      string
@@ -175,6 +180,9 @@ func verifyEntrySnapshot(dh *dirHandle, base, kind, fullPath string, entry entry
 		info, err := dh.lstatEntry(base)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if verifyEntryHook != nil {
+					verifyEntryHook(kind)
+				}
 				return nil
 			}
 			return fmt.Errorf("stat %s %s before write: %w", kind, fullPath, err)
@@ -207,6 +215,9 @@ func verifyEntrySnapshot(dh *dirHandle, base, kind, fullPath string, entry entry
 	if raw != entry.raw {
 		return fmt.Errorf("%s %s changed while envalign was running; aborting to avoid overwriting concurrent changes", kind, fullPath)
 	}
+	if verifyEntryHook != nil {
+		verifyEntryHook(kind)
+	}
 	return nil
 }
 
@@ -217,8 +228,14 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 	return verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
 }
 
-func verifyTargetAndBackupSnapshot(snap targetSnapshot) error {
-	if err := verifyTargetSnapshot(snap); err != nil {
+// verifyBeforeBackupWrite checks parent directory, target, and backup
+// snapshots in that order so the backup entry is verified last, closest to
+// backup publication.
+func verifyBeforeBackupWrite(snap targetSnapshot) error {
+	if err := verifyParentDir(snap); err != nil {
+		return err
+	}
+	if err := verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target); err != nil {
 		return err
 	}
 	if snap.trackBackup {
@@ -228,6 +245,82 @@ func verifyTargetAndBackupSnapshot(snap targetSnapshot) error {
 		}
 	}
 	return nil
+}
+
+// verifyBeforeTargetWrite checks parent directory, published backup, and
+// target snapshots in that order so the target entry is verified last, closest
+// to the final atomic rename/link.
+//
+// Note: snapshot checks detect concurrent edits before publication, while
+// uncoordinated writes racing inside the final filesystem rename window cannot
+// be eliminated without external file locking.
+func verifyBeforeTargetWrite(snap targetSnapshot) error {
+	if err := verifyParentDir(snap); err != nil {
+		return err
+	}
+	if snap.trackBackup {
+		backupPath := snap.path + ".bak"
+		if err := verifyEntrySnapshot(snap.dh, filepath.Base(backupPath), "backup", backupPath, snap.backup); err != nil {
+			return err
+		}
+	}
+	return verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
+}
+
+func verifyTempBeforePublish(dh *dirHandle, tmpBase string, tmpInfo os.FileInfo, expectedSize int64, targetPath string) error {
+	curInfo, err := dh.lstatEntry(tmpBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("temporary file for %s was removed before publish; aborting", targetPath)
+		}
+		return fmt.Errorf("stat temporary file for %s before publish: %w", targetPath, err)
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.Mode().IsRegular() || !os.SameFile(tmpInfo, curInfo) {
+		return fmt.Errorf("temporary file for %s was replaced before publish; aborting", targetPath)
+	}
+	if curInfo.Mode().Perm() != tmpInfo.Mode().Perm() {
+		return fmt.Errorf("temporary file for %s permissions changed before publish; aborting", targetPath)
+	}
+	if curInfo.Size() != expectedSize {
+		return fmt.Errorf("temporary file for %s was modified before publish; aborting", targetPath)
+	}
+	return nil
+}
+
+func verifyPublishedEntry(dh *dirHandle, base, fullPath, expectedContent string, publishedInfo os.FileInfo) error {
+	raw, info, existed, err := dh.readAndStatEntry(base)
+	if err != nil {
+		return fmt.Errorf("post-publish verification failed for %s: %w", fullPath, err)
+	}
+	if !existed {
+		return fmt.Errorf("post-publish verification failed for %s: file is missing after publish", fullPath)
+	}
+	if publishedInfo != nil && !os.SameFile(publishedInfo, info) {
+		return fmt.Errorf("post-publish verification failed for %s: published file identity does not match written temp file", fullPath)
+	}
+	if publishedInfo != nil && info.Mode().Perm() != publishedInfo.Mode().Perm() {
+		return fmt.Errorf("post-publish verification failed for %s: published permissions %#o do not match expected %#o", fullPath, info.Mode().Perm(), publishedInfo.Mode().Perm())
+	}
+	if raw != expectedContent {
+		return fmt.Errorf("post-publish verification failed for %s: published content does not match written content", fullPath)
+	}
+	return nil
+}
+
+func removeTempIfSame(dh *dirHandle, tmpBase string, expected os.FileInfo) {
+	if dh == nil || tmpBase == "" {
+		return
+	}
+	if expected != nil {
+		cur, err := dh.lstatEntry(tmpBase)
+		if err != nil {
+			return
+		}
+		if cur.Mode()&os.ModeSymlink != 0 || !cur.Mode().IsRegular() || !os.SameFile(expected, cur) {
+			return
+		}
+	}
+	dh.removeTemp(tmpBase)
 }
 
 func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.FileMode, beforePublish func() error) (publishedInfo os.FileInfo, retErr error) {
@@ -250,6 +343,13 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	tmpInfo, err := tmpFile.Stat()
+	if err != nil {
+		_ = tmpFile.Truncate(0)
+		_ = tmpFile.Close()
+		dh.removeTemp(tmpBase)
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+	}
 	tmpOpen := true
 	tmpRemoved := false
 	defer func() {
@@ -258,7 +358,7 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 			_ = tmpFile.Close()
 		}
 		if !tmpRemoved {
-			dh.removeTemp(tmpBase)
+			removeTempIfSame(dh, tmpBase, tmpInfo)
 		}
 	}()
 
@@ -268,14 +368,18 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 			return nil, err
 		}
 	}
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpInfo, int64(len(content)), path); err != nil {
+		return nil, err
+	}
+	publishedInfo = tmpInfo
 	if mode != 0o600 {
 		if err := tmpFile.Chmod(mode); err != nil {
 			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
 		}
-	}
-	publishedInfo, err = tmpFile.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		publishedInfo, err = tmpFile.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		}
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
@@ -286,6 +390,9 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	// Link atomically publishes the complete synced temp file inside the anchored
 	// directory without overwriting if another process created path concurrently.
 	if err := dh.linkTemp(tmpBase, targetBase); err == nil {
+		if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
+			return nil, err
+		}
 		// Defer removes the temporary link name while leaving targetBase intact.
 		return publishedInfo, nil
 	} else if errors.Is(err, os.ErrExist) {
@@ -294,7 +401,7 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 		return nil, fmt.Errorf("publish %s: %w", path, err)
 	}
 
-	dh.removeTemp(tmpBase)
+	removeTempIfSame(dh, tmpBase, tmpInfo)
 	tmpRemoved = true
 
 	// Fallback only for filesystems that do not support hard links: re-verify
@@ -340,6 +447,9 @@ func writeNewFileAtomic(dh *dirHandle, path string, content string, mode os.File
 	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("close %s: %w", path, err)
 	}
+	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
+		return nil, err
+	}
 	return publishedInfo, nil
 }
 
@@ -363,6 +473,13 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	tmpInfo, err := tmpFile.Stat()
+	if err != nil {
+		_ = tmpFile.Truncate(0)
+		_ = tmpFile.Close()
+		dh.removeTemp(tmpBase)
+		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+	}
 	tmpOpen := true
 	cleanup := true
 	defer func() {
@@ -371,7 +488,7 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 			_ = tmpFile.Close()
 		}
 		if cleanup {
-			dh.removeTemp(tmpBase)
+			removeTempIfSame(dh, tmpBase, tmpInfo)
 		}
 	}()
 
@@ -385,14 +502,18 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 			return nil, err
 		}
 	}
+	if err := verifyTempBeforePublish(dh, tmpBase, tmpInfo, int64(len(content)), path); err != nil {
+		return nil, err
+	}
+	publishedInfo := tmpInfo
 	if mode != 0o600 {
 		if err := tmpFile.Chmod(mode); err != nil {
 			return nil, fmt.Errorf("chmod temp file for %s: %w", path, err)
 		}
-	}
-	publishedInfo, err := tmpFile.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		publishedInfo, err = tmpFile.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat temp file for %s: %w", path, err)
+		}
 	}
 	if err := tmpFile.Close(); err != nil {
 		tmpOpen = false
@@ -404,6 +525,9 @@ func writeFileAtomic(dh *dirHandle, path string, content string, mode os.FileMod
 		return nil, fmt.Errorf("replace %s: %w", path, err)
 	}
 	cleanup = false
+	if err := verifyPublishedEntry(dh, targetBase, path, content, publishedInfo); err != nil {
+		return nil, err
+	}
 	return publishedInfo, nil
 }
 
