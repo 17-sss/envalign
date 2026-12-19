@@ -16,8 +16,9 @@ The maintenance and release references below are in Korean.
 | --- | --- |
 | `cmd/envalign` | CLI 진입점 (`envalign` 바이너리) |
 | `internal/dotenv` | 무손실 `.env` 파서·시리얼라이저(멀티라인, 인라인 주석, 주석 옵션 키, CRLF/BOM) |
-| `internal/sync` | 순수 동기화·diff 엔진(안전 우선 보존, Extra 섹션, `--prune`, 인터랙티브 값 인용) |
+| `internal/sync` | 순수 동기화·마스킹 diff·빈 값 검사 엔진(안전 우선 보존, Extra 섹션, `--prune`, `--diff`, 인터랙티브 값 인용) |
 | `internal/resolve` | 템플릿·타겟 경로 해석 및 모호성·동일 파일 차단 |
+| `internal/config` | `.envalign.json` 다중 타겟 설정 탐지·검증·기본 옵션 병합 |
 | `internal/cli` | 인자 파싱, 출력 포맷팅, 원자적 파일 쓰기·백업 |
 | `version.go` | 루트 [VERSION](../VERSION) 임베딩 및 `-ldflags` 오버라이드 |
 | `bin/envalign.js`, `scripts/npm-runtime.mjs`, `scripts/install.mjs` | npm 래퍼 진입점 및 `SHA256SUMS` 검증 기반 바이너리 다운로더 |

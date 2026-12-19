@@ -6,16 +6,17 @@ Envalign es una CLI escrita en Go que sincroniza y verifica archivos `.env` loca
 
 - **Seguro por defecto**: Conserva los valores locales existentes (incluido `KEY=` vacío a propósito). Las claves eliminadas de la plantilla se conservan al final en la sección `# --- Extra / Deprecated (not in template) ---`, salvo que se indique `--prune`.
 - **Análisis sin pérdida**: Mantiene signos `=` dentro de los valores, cadenas multilínea con comillas dobles/simples/invertidas (como claves PEM), comentarios en línea, valores activos en el lugar de claves opcionales comentadas (`# REDIS_URL=...`) y los marcadores CRLF/BOM.
-- **Sin exposición de secretos**: La salida de resumen, `--dry-run` y `check` muestra solo nombres de claves y conteos, nunca valores locales existentes.
+- **Sin exposición de secretos**: La salida de resumen, `--dry-run`, `--diff` y `check` nunca muestra valores locales existentes; el diff enmascarado los sustituye por `<preserved>` o `<redacted>`.
+- **Listo para monorepos**: Declara múltiples pares plantilla/destino en `.envalign.json` y sincroniza o comprueba todos con un solo comando.
 
 ## Instalación
 
-Elige el método adecuado para tu entorno (una vez publicado públicamente, npm y `go install` no requieren compilación local):
+Elige el método adecuado para tu entorno:
 
 - **npm / npx** (Node.js 18+; instala el comando `envalign` descargando el binario precompilado para macOS/Linux/Windows `amd64`/`arm64` desde GitHub Releases y verificando `SHA256SUMS`):
 
   ```sh
-  npx envalign-cli --dry-run
+  npx envalign-cli --dry-run --diff
   npm install -g envalign-cli
   ```
 
@@ -33,11 +34,9 @@ Elige el método adecuado para tu entorno (una vez publicado públicamente, npm 
 
 ## Ejecuta tu primera sincronización
 
-Desde la raíz del repositorio, compila el binario (o sustituye por `envalign` si lo instalaste globalmente) y prueba con un directorio temporal.
+Usa el binario instalado `envalign` (o compílalo con `go build -o ./bin/envalign ./cmd/envalign` y usa `./bin/envalign`) en un directorio temporal:
 
 ```sh
-go build -o ./bin/envalign ./cmd/envalign
-
 tmp=$(mktemp -d)
 cat <<'EOF' > "$tmp/.env.example"
 # --- Server ---
@@ -52,11 +51,11 @@ REDIS_URL=redis://127.0.0.1:6379
 OLD_SECRET=keep-me
 EOF
 
-./bin/envalign --dir "$tmp" --dry-run
-./bin/envalign --dir "$tmp" --backup
+envalign --dir "$tmp" --dry-run --diff
+envalign --dir "$tmp" --backup
 ```
 
-`--dry-run` no modifica archivos y muestra que se añadiría `NEW_FLAG` y se conservaría `OLD_SECRET` en la sección extra. Al ejecutar con `--backup`, guarda el archivo original en `$tmp/.env.bak` y actualiza `$tmp/.env` de forma atómica:
+`--dry-run --diff` no modifica archivos y muestra un diff unificado enmascarado (`PORT=<preserved> # local dev port`, `+NEW_FLAG=false`, `OLD_SECRET=<preserved>`) sin revelar secretos locales. Al ejecutar con `--backup`, guarda el archivo original en `$tmp/.env.bak` y actualiza `$tmp/.env` de forma atómica:
 
 - `PORT` conserva `8080` y hereda el comentario en línea de la plantilla (`# local dev port`).
 - `NEW_FLAG=false` se inserta en su posición dentro de la plantilla.
@@ -67,41 +66,75 @@ Elimina el directorio temporal al terminar (`rm -rf "$tmp"`).
 
 ## Detección automática y opciones principales
 
-Si omites las rutas de plantilla y destino, Envalign busca en `--dir` (por defecto `.`):
+Si omites las rutas de plantilla y destino, Envalign busca primero `.envalign.json` en `--dir` (por defecto `.`). Si no existe archivo de configuración, busca en `--dir`:
 
 - **Plantillas**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
 - **Destinos**: `.env`, `.env.local` (usa `.env` por defecto si no existe ninguno)
 
-Si coinciden varios candidatos, Envalign devuelve un error en lugar de adivinar. Indica las rutas con argumentos posicionales (`<template> <target>`) o con `-t`/`-o`:
+Si coinciden varios candidatos, Envalign devuelve un error en lugar de adivinar. Indica las rutas con argumentos posicionales (`<template> <target>`) o con `-t`/`-o` (las rutas explícitas también omiten `.envalign.json` autodetectado):
 
 ```sh
-./bin/envalign .env.template .env.local
-./bin/envalign sync --template .env.sample --target .env.local --backup
+envalign .env.template .env.local
+envalign sync --template .env.sample --target .env.local --backup
 ```
 
 | Opción | Descripción |
 | --- | --- |
+| `--config <path>` | Ruta de configuración JSON multiarchivo (autodetecta `.envalign.json` en `--dir`) |
 | `-t, --template <path>` | Ruta del archivo plantilla |
 | `-o, --target <path>` | Ruta del archivo `.env` local de destino |
 | `-d, --dir <path>` | Directorio base para resolver rutas y autodetección (por defecto `.`) |
 | `-n, --dry-run` | Previsualiza los cambios sin modificar archivos |
+| `--diff` | Con `--dry-run` o `check`, muestra un diff unificado enmascarado (`<preserved>`/`<redacted>`) |
 | `-c, --check` | Comprueba el estado de sincronización sin modificar archivos (igual que `envalign check`) |
 | `--strict` | Con `check`/`--check`, también falla (código `1`) si existen claves extra |
+| `--disallow-empty` | Con `check`/`--check`, también falla (código `1`) si una clave de plantilla tiene valor vacío |
 | `--prune` | Elimina claves ausentes de la plantilla en lugar de conservarlas en la sección extra |
 | `-b, --backup` | Crea `<target>.bak` antes de sobrescribir un destino existente |
 | `-i, --interactive` | Solicita por entrada estándar los valores de claves nuevas |
 | `-v, --version` | Muestra la versión integrada en `VERSION` (igual que `envalign version`) |
 
+## Configuración multiarchivo / monorepo (`.envalign.json`)
+
+Coloca un archivo `.envalign.json` en la raíz del repositorio (o pasa `--config <path>`) para gestionar múltiples pares de archivos `.env` en un solo comando. Las rutas relativas se resuelven respecto al directorio del archivo de configuración, y las opciones superiores (`strict`, `disallowEmpty`, `prune`, `backup`) sirven como valores predeterminados que cada destino o bandera CLI puede sobrescribir:
+
+```json
+{
+  "backup": true,
+  "targets": [
+    {
+      "name": "web",
+      "template": "apps/web/.env.example",
+      "target": "apps/web/.env.local"
+    },
+    {
+      "name": "api",
+      "dir": "apps/api",
+      "strict": true,
+      "disallowEmpty": true
+    }
+  ]
+}
+```
+
+```sh
+envalign check
+envalign --dry-run --diff
+envalign sync
+```
+
+Todos los destinos configurados se validan y analizan antes de escribir cualquier archivo, y se rechazan rutas de destino duplicadas.
+
 ## Integración con Git hooks y CI (`check`)
 
-`envalign check` devuelve `0` si está sincronizado, `1` si faltan claves requeridas o el archivo destino (o hay claves extra con `--strict`), y `2` ante errores de uso, análisis o E/S. Puedes conectarlo directamente a `lefthook`, `husky` o CI:
+`envalign check` devuelve `0` si está sincronizado, `1` si faltan claves requeridas o el archivo destino (o hay claves extra con `--strict`, o valores vacíos con `--disallow-empty`), y `2` ante errores de uso, configuración, análisis o E/S. Puedes conectarlo directamente a `lefthook`, `husky` o CI:
 
 ```yaml
 # lefthook.yml
 post-merge:
   commands:
     envalign:
-      run: envalign check
+      run: envalign check --disallow-empty
 ```
 
 ## Verificación local

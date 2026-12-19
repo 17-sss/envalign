@@ -6,16 +6,17 @@ Envalign 是一个 Go CLI 工具：当 `.env.example` 等模板文件更新时�
 
 - **默认安全**: 保留本地已有的键和值（包括刻意留空的 `KEY=`）。模板中已移除的键默认不会被删除，而是保留在文件底部的 `# --- Extra / Deprecated (not in template) ---` 区域，除非显式传入 `--prune`。
 - **无损解析**: 保留值中的 `=`、双引号/单引号/反引号多行值（如 PEM 密钥）、行内注释、模板中注释掉的可选键（`# REDIS_URL=...`）对应的本地启用值（原位保留），以及 CRLF/BOM。
-- **不回显密钥**: 摘要、`--dry-run` 和 `check` 输出仅显示键名与数量，不输出已有本地值。
+- **不回显密钥**: 摘要、`--dry-run`、`--diff` 和 `check` 输出绝不泄露已有本地密钥值，脱敏 diff 会将本地值替换为 `<preserved>` 或 `<redacted>`。
+- **支持 Monorepo**: 可通过 `.envalign.json` 配置多组模板/目标环境文件，一条命令完成全部同步或检查。
 
 ## 安装
 
-根据使用环境选择合适的方式（公开发布后可直接通过 npm 或 `go install` 安装，无需本地编译）：
+根据使用环境选择合适的方式：
 
 - **npm / npx**（Node.js 18+，从 GitHub Releases 下载 macOS/Linux/Windows `amd64`/`arm64` 预编译二进制并校验 `SHA256SUMS`，全局安装后提供 `envalign` 命令）：
 
   ```sh
-  npx envalign-cli --dry-run
+  npx envalign-cli --dry-run --diff
   npm install -g envalign-cli
   ```
 
@@ -33,11 +34,9 @@ Envalign 是一个 Go CLI 工具：当 `.env.example` 等模板文件更新时�
 
 ## 运行第一次同步
 
-在仓库根目录构建二进制文件（若已全局安装可直接运行 `envalign`），并在临时目录中运行示例。
+使用已安装的 `envalign`（或通过 `go build -o ./bin/envalign ./cmd/envalign` 构建后替换为 `./bin/envalign`），在临时目录中运行示例：
 
 ```sh
-go build -o ./bin/envalign ./cmd/envalign
-
 tmp=$(mktemp -d)
 cat <<'EOF' > "$tmp/.env.example"
 # --- Server ---
@@ -52,11 +51,11 @@ REDIS_URL=redis://127.0.0.1:6379
 OLD_SECRET=keep-me
 EOF
 
-./bin/envalign --dir "$tmp" --dry-run
-./bin/envalign --dir "$tmp" --backup
+envalign --dir "$tmp" --dry-run --diff
+envalign --dir "$tmp" --backup
 ```
 
-`--dry-run` 不会修改文件，仅预览将新增的 `NEW_FLAG` 以及将保留在底部区域的 `OLD_SECRET`。接着使用 `--backup` 执行，会先将原文件备份到 `$tmp/.env.bak`，再原子更新 `$tmp/.env`：
+`--dry-run --diff` 不会修改文件，而是输出脱敏后的 unified diff（`PORT=<preserved> # local dev port`、`+NEW_FLAG=false`、`OLD_SECRET=<preserved>`），不泄露本地值。接着使用 `--backup` 执行，会先将原文件备份到 `$tmp/.env.bak`，再原子更新 `$tmp/.env`：
 
 - `PORT` 保留原有值 `8080`，并继承模板中的行内注释（`# local dev port`）。
 - `NEW_FLAG=false` 插入到模板对应的位置。
@@ -67,41 +66,75 @@ EOF
 
 ## 文件自动检测与常用参数
 
-省略模板和目标路径时，Envalign 会在 `--dir`（默认 `.`）中查找以下候选文件：
+省略模板和目标路径时，Envalign 会先检查 `--dir`（默认 `.`）中是否存在 `.envalign.json`。若不存在配置文件，则查找以下候选文件：
 
 - **模板候选**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
 - **目标候选**: `.env`, `.env.local`（两者都不存在时默认使用 `.env`）
 
-若匹配到多个候选文件，Envalign 会直接报错而不会猜测覆盖。请通过位置参数（`<template> <target>`）或 `-t`/`-o` 显式指定：
+若匹配到多个候选文件，Envalign 会直接报错而不会猜测覆盖。请通过位置参数（`<template> <target>`）或 `-t`/`-o` 显式指定（显式路径也会覆盖自动发现的 `.envalign.json`）：
 
 ```sh
-./bin/envalign .env.template .env.local
-./bin/envalign sync --template .env.sample --target .env.local --backup
+envalign .env.template .env.local
+envalign sync --template .env.sample --target .env.local --backup
 ```
 
 | 参数 | 说明 |
 | --- | --- |
+| `--config <path>` | 多目标 JSON 配置文件路径（自动检测 `--dir` 中的 `.envalign.json`） |
 | `-t, --template <path>` | 模板环境文件路径 |
 | `-o, --target <path>` | 目标本地环境文件路径 |
 | `-d, --dir <path>` | 路径解析与自动检测基准目录（默认 `.`） |
 | `-n, --dry-run` | 仅预览变更，不写入文件 |
+| `--diff` | 配合 `--dry-run` 或 `check` 输出脱敏 unified diff（`<preserved>`/`<redacted>`） |
 | `-c, --check` | 仅检查同步状态，不修改文件（同 `envalign check`） |
 | `--strict` | 配合 `check`/`--check`，存在模板外 extra 键时也返回失败（退出码 `1`） |
+| `--disallow-empty` | 配合 `check`/`--check`，已存在的模板键值为空（`KEY=`）时也返回失败（退出码 `1`） |
 | `--prune` | 删除模板中不再存在的键，而非保留在 Extra 区域 |
 | `-b, --backup` | 覆盖已有目标文件前先写入 `<target>.bak` |
 | `-i, --interactive` | 通过标准输入交互填写新增键的值 |
 | `-v, --version` | 输出内嵌 `VERSION` 版本号（同 `envalign version`） |
 
+## 多文件 / Monorepo 配置（`.envalign.json`）
+
+在仓库根目录放置 `.envalign.json`（或传入 `--config <path>`），即可一条命令管理多组环境文件。相对路径基于配置文件所在目录解析，顶层选项（`strict`、`disallowEmpty`、`prune`、`backup`）作为默认值，可被单个目标或 CLI 参数覆盖：
+
+```json
+{
+  "backup": true,
+  "targets": [
+    {
+      "name": "web",
+      "template": "apps/web/.env.example",
+      "target": "apps/web/.env.local"
+    },
+    {
+      "name": "api",
+      "dir": "apps/api",
+      "strict": true,
+      "disallowEmpty": true
+    }
+  ]
+}
+```
+
+```sh
+envalign check
+envalign --dry-run --diff
+envalign sync
+```
+
+写入任何文件前都会先校验并解析全部目标，同时拒绝指向同一目标文件的重复配置。
+
 ## Git 钩子与 CI 集成（`check`）
 
-`envalign check` 同步一致时返回退出码 `0`，缺少必需键或目标文件（或在 `--strict` 下存在 extra 键）时返回 `1`，参数/解析/I/O 错误时返回 `2`。可直接接入 `lefthook`、`husky` 或 CI：
+`envalign check` 同步一致时返回退出码 `0`，缺少必需键或目标文件（以及 `--strict` 下的 extra 键或 `--disallow-empty` 下的空值）时返回 `1`，参数/配置/解析/I/O 错误时返回 `2`。可直接接入 `lefthook`、`husky` 或 CI：
 
 ```yaml
 # lefthook.yml
 post-merge:
   commands:
     envalign:
-      run: envalign check
+      run: envalign check --disallow-empty
 ```
 
 ## 本地验证
