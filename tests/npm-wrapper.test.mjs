@@ -10,9 +10,24 @@ import {
   RELEASE_TARGETS, archiveName, binaryName, expectedReleaseAssetNames,
   parseChecksums, resolvePlatformTarget, sha256Hex, verifyChecksum,
 } from '../scripts/npm-runtime.mjs';
-import {assertReleaseAssetsComplete} from '../scripts/verify-release-assets.mjs';
+import {assertReleaseAssetsComplete, verifyReleaseAssetChecksums} from '../scripts/verify-release-assets.mjs';
 
 const repositoryRoot = resolve('.');
+
+function isolatedEnv(overrides = {}) {
+  const env = {...process.env};
+  for (const key of [
+    'ENVALIGN_BINARY_PATH',
+    'ENVALIGN_CACHE_DIR',
+    'ENVALIGN_VENDOR_DIR',
+    'ENVALIGN_DOWNLOAD_BASE_URL',
+    'ENVALIGN_SKIP_DOWNLOAD',
+    'ENVALIGN_FORCE_DOWNLOAD',
+  ]) {
+    delete env[key];
+  }
+  return {...env, ...overrides};
+}
 
 function runNodeAsync(args, env) {
   return new Promise((resolvePromise, reject) => {
@@ -87,19 +102,72 @@ test('platform mapping, archive names and checksum verification', () => {
   assert.throws(() => parseChecksums('invalid line'), /Malformed SHA256SUMS/u);
 });
 
-test('release asset completeness gate checks all 6 archives plus SHA256SUMS', () => {
-  const expected = expectedReleaseAssetNames('0.3.0');
+test('release asset gate validates upload state, size, and SHA256SUMS hash integrity', async () => {
+  const version = '0.3.0';
+  const expected = expectedReleaseAssetNames(version);
+  const files = new Map();
+  const checksumLines = [];
+  for (const target of RELEASE_TARGETS) {
+    const name = archiveName(version, target);
+    const bytes = Buffer.from(`synthetic-archive-${name}`);
+    files.set(name, bytes);
+    checksumLines.push(`${sha256Hex(bytes)}  ${name}`);
+  }
+  const checksumsBuf = Buffer.from(`${checksumLines.join('\n')}\n`);
+  files.set('SHA256SUMS', checksumsBuf);
+
   const completeRelease = {
     draft: false,
     prerelease: false,
-    assets: expected.map((name) => ({name})),
+    assets: expected.map((name) => ({
+      name,
+      state: 'uploaded',
+      size: files.get(name).length,
+      browser_download_url: `https://example.invalid/${name}`,
+    })),
   };
-  assert.deepEqual(assertReleaseAssetsComplete(completeRelease, '0.3.0'), expected);
-  assert.throws(() => assertReleaseAssetsComplete(null, '0.3.0'), /does not exist/u);
-  assert.throws(() => assertReleaseAssetsComplete({...completeRelease, draft: true}, '0.3.0'), /stable release/u);
+
+  assert.deepEqual(assertReleaseAssetsComplete(completeRelease, version), expected);
+  assert.throws(() => assertReleaseAssetsComplete(null, version), /does not exist/u);
+  assert.throws(() => assertReleaseAssetsComplete({...completeRelease, draft: true}, version), /stable release/u);
   assert.throws(
-    () => assertReleaseAssetsComplete({...completeRelease, assets: completeRelease.assets.slice(1)}, '0.3.0'),
+    () => assertReleaseAssetsComplete({...completeRelease, assets: completeRelease.assets.slice(1)}, version),
     /SHA256SUMS/u,
+  );
+  assert.throws(
+    () => assertReleaseAssetsComplete({
+      ...completeRelease,
+      assets: completeRelease.assets.map((asset, i) => (i === 1 ? {...asset, state: 'starter'} : asset)),
+    }, version),
+    /not uploaded/u,
+  );
+  assert.throws(
+    () => assertReleaseAssetsComplete({
+      ...completeRelease,
+      assets: completeRelease.assets.map((asset, i) => (i === 1 ? {...asset, size: 0} : asset)),
+    }, version),
+    /invalid size/u,
+  );
+
+  const mockFetch = async (url) => {
+    const name = url.slice(url.lastIndexOf('/') + 1);
+    const bytes = files.get(name);
+    if (!bytes) {
+      return {ok: false, status: 404, statusText: 'Not Found'};
+    }
+    return {ok: true, status: 200, arrayBuffer: async () => bytes};
+  };
+
+  await verifyReleaseAssetChecksums({release: completeRelease, version, fetchImpl: mockFetch});
+
+  // Corrupt one archive byte while preserving length: must fail SHA-256 verification.
+  const firstArchive = archiveName(version, RELEASE_TARGETS[0]);
+  const corrupted = Buffer.from(files.get(firstArchive));
+  corrupted[0] ^= 0xff;
+  files.set(firstArchive, corrupted);
+  await assert.rejects(
+    verifyReleaseAssetChecksums({release: completeRelease, version, fetchImpl: mockFetch}),
+    /SHA-256 checksum mismatch/u,
   );
 });
 
@@ -124,22 +192,20 @@ test('end-to-end npm wrapper: build archive, verify SHA256, postinstall, lazy ca
   // 1. postinstall installs verified binary into ENVALIGN_VENDOR_DIR
   const vendorDir = join(root, 'vendor');
   const cacheDir = join(root, 'cache-unused');
-  const installRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], {
-    ...process.env,
+  const installRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], isolatedEnv({
     ENVALIGN_DOWNLOAD_BASE_URL: baseUrl,
     ENVALIGN_FORCE_DOWNLOAD: '1',
     ENVALIGN_VENDOR_DIR: vendorDir,
     ENVALIGN_CACHE_DIR: cacheDir,
-  });
+  }));
   assert.equal(installRun.status, 0, installRun.stderr);
 
   // 2. bin/envalign.js runs the installed binary and forwards stdout + exit codes (0 and 1)
-  const versionRun = await runNodeAsync([join(repositoryRoot, 'bin/envalign.js'), 'version'], {
-    ...process.env,
+  const versionRun = await runNodeAsync([join(repositoryRoot, 'bin/envalign.js'), 'version'], isolatedEnv({
     ENVALIGN_DOWNLOAD_BASE_URL: 'http://127.0.0.1:1', // must NOT download when vendor binary exists
     ENVALIGN_VENDOR_DIR: vendorDir,
     ENVALIGN_CACHE_DIR: cacheDir,
-  });
+  }));
   assert.equal(versionRun.status, 0, versionRun.stderr);
   assert.equal(versionRun.stdout.trim(), `envalign v${pkg.version}`);
 
@@ -149,11 +215,10 @@ test('end-to-end npm wrapper: build archive, verify SHA256, postinstall, lazy ca
   writeFileSync(join(envFixtureDir, '.env'), 'PORT=8080\n');
   const checkRun = await runNodeAsync(
     [join(repositoryRoot, 'bin/envalign.js'), 'check', '--dir', envFixtureDir],
-    {
-      ...process.env,
+    isolatedEnv({
       ENVALIGN_VENDOR_DIR: vendorDir,
       ENVALIGN_CACHE_DIR: cacheDir,
-    },
+    }),
   );
   assert.equal(checkRun.status, 1, `expected exit 1 for out-of-sync check, stderr=${checkRun.stderr}`);
   assert.match(checkRun.stdout, /NEW_KEY \(missing\)/u);
@@ -161,26 +226,25 @@ test('end-to-end npm wrapper: build archive, verify SHA256, postinstall, lazy ca
   // 3. Lazy download fallback into user cache when postinstall was skipped
   const lazyVendorDir = join(root, 'empty-vendor');
   const lazyCacheDir = join(root, 'lazy-cache');
-  const lazyRun = await runNodeAsync([join(repositoryRoot, 'bin/envalign.js'), 'version'], {
-    ...process.env,
+  const lazyRun = await runNodeAsync([join(repositoryRoot, 'bin/envalign.js'), 'version'], isolatedEnv({
     ENVALIGN_DOWNLOAD_BASE_URL: baseUrl,
     ENVALIGN_VENDOR_DIR: lazyVendorDir,
     ENVALIGN_CACHE_DIR: lazyCacheDir,
-  });
+  }));
   assert.equal(lazyRun.status, 0, lazyRun.stderr);
   assert.equal(lazyRun.stdout.trim(), `envalign v${pkg.version}`);
 
   // 4. ENVALIGN_SKIP_DOWNLOAD=1 skips download cleanly even against unreachable URL
-  const skipRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], {
-    ...process.env,
+  const skipRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], isolatedEnv({
     ENVALIGN_SKIP_DOWNLOAD: '1',
     ENVALIGN_FORCE_DOWNLOAD: '1',
     ENVALIGN_DOWNLOAD_BASE_URL: 'http://127.0.0.1:1',
     ENVALIGN_VENDOR_DIR: join(root, 'skip-vendor'),
-  });
+    ENVALIGN_CACHE_DIR: join(root, 'skip-cache'),
+  }));
   assert.equal(skipRun.status, 0, skipRun.stderr);
 
-  // 5. Tampered archive is rejected before extraction
+  // 5. Tampered archive is rejected before extraction even when host user cache exists
   const tamperedDir = join(root, 'tampered-assets');
   mkdirSync(tamperedDir);
   const archiveFile = build.artifacts[0].filename;
@@ -189,13 +253,12 @@ test('end-to-end npm wrapper: build archive, verify SHA256, postinstall, lazy ca
   tamperedBytes[0] ^= 0xff;
   writeFileSync(join(tamperedDir, archiveFile), tamperedBytes);
   const tamperedUrl = await startStaticServer(t, tamperedDir);
-  const tamperedVendorDir = join(root, 'tampered-vendor');
-  const tamperedRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], {
-    ...process.env,
+  const tamperedRun = await runNodeAsync([join(repositoryRoot, 'scripts/install.mjs')], isolatedEnv({
     ENVALIGN_DOWNLOAD_BASE_URL: tamperedUrl,
     ENVALIGN_FORCE_DOWNLOAD: '1',
-    ENVALIGN_VENDOR_DIR: tamperedVendorDir,
-  });
+    ENVALIGN_VENDOR_DIR: join(root, 'tampered-vendor'),
+    ENVALIGN_CACHE_DIR: join(root, 'tampered-cache'),
+  }));
   assert.notEqual(tamperedRun.status, 0);
   assert.match(tamperedRun.stderr, /SHA-256 checksum mismatch/u);
 });

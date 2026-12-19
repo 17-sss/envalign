@@ -4,8 +4,8 @@
   "description": "Synchronize and check gitignored local .env files from a template without losing values, multiline entries, or comments.",
   "type": "module",
   "bin": {
-    "envalign": "./bin/envalign.js",
-    "envalign-cli": "./bin/envalign.js"
+    "envalign": "bin/envalign.js",
+    "envalign-cli": "bin/envalign.js"
   },
   "files": [
     "bin/envalign.js",
