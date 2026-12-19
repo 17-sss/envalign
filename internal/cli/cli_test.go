@@ -856,6 +856,68 @@ func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
 	}
 }
 
+func TestCLIDanglingConfigSymlinkFailsAcrossAllModes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env.example"), []byte("A=1\nB=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("A=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-config.json"), filepath.Join(dir, ".envalign.json")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"check", "--dir", dir},
+		{"--dir", dir, "--dry-run"},
+		{"sync", "--dir", dir},
+	} {
+		code, _, errOut := runCLI(args, "")
+		if code != ExitError || !strings.Contains(errOut, "cannot be resolved") {
+			t.Fatalf("args %v: expected dangling config symlink error, got code=%d stderr=%q", args, code, errOut)
+		}
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, ".env"))
+	if string(got) != "A=keep\n" {
+		t.Fatalf("root .env was modified despite dangling config symlink: %q", string(got))
+	}
+}
+
+func TestBackupWriteAbortsWhenParentDirectoryReplacedBeforeRename(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	otherDir := filepath.Join(root, "other")
+	movedDir := filepath.Join(root, "app-moved")
+	for _, d := range []string{appDir, otherDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tgtPath := filepath.Join(appDir, ".env")
+	if err := os.WriteFile(tgtPath, []byte("SECRET=top-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := captureTargetSnapshot(tgtPath, true, "SECRET=top-secret\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	backupPath := tgtPath + ".bak"
+	err = writeFileAtomic(backupPath, "SECRET=top-secret\n", backupFileMode, func() error {
+		if rErr := os.Rename(appDir, movedDir); rErr == nil {
+			_ = os.Symlink(otherDir, appDir)
+		}
+		return verifyTargetSnapshot(snap)
+	})
+	if err == nil || !strings.Contains(err.Error(), "parent directory") {
+		t.Fatalf("expected backup write to abort on parent replacement, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, ".env.bak")); !os.IsNotExist(err) {
+		t.Fatal("backup was written into redirected parent directory")
+	}
+}
+
 func TestCLIVersionAndHelp(t *testing.T) {
 	code, out, _ := runCLI([]string{"version"}, "")
 	if code != ExitOK || !strings.HasPrefix(out, "envalign v") {

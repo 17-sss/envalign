@@ -32,3 +32,15 @@ func TestCLIRefusesNonRegularBackupFile(t *testing.T) {
 		t.Fatalf("FIFO backup path was altered or removed: info=%v err=%v", info, err)
 	}
 }
+
+func TestIsHardLinkUnsupportedClassifiesErrorsProperly(t *testing.T) {
+	if isHardLinkUnsupported(syscall.ENOENT) {
+		t.Fatal("ENOENT must not trigger hard-link fallback")
+	}
+	if isHardLinkUnsupported(syscall.EEXIST) {
+		t.Fatal("EEXIST must not trigger hard-link fallback")
+	}
+	if !isHardLinkUnsupported(syscall.EOPNOTSUPP) || !isHardLinkUnsupported(syscall.EXDEV) || !isHardLinkUnsupported(syscall.EPERM) {
+		t.Fatal("expected EOPNOTSUPP, EXDEV, and EPERM to be recognized as hard-link capability errors")
+	}
+}

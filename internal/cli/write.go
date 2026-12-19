@@ -113,7 +113,7 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 	return nil
 }
 
-func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePublish func() error) error {
+func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePublish func() error) (retErr error) {
 	if err := ensureWritableRegularOrAbsent(path); err != nil {
 		return err
 	}
@@ -138,12 +138,17 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePub
 		return nil
 	} else if errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+	} else if !isHardLinkUnsupported(err) {
+		return fmt.Errorf("publish %s: %w", path, err)
 	}
 
-	// Fallback for filesystems that do not support hard links: create exclusively
-	// with O_CREATE|O_EXCL at 0600 (non-atomic write). On write/sync failure,
-	// truncate only our open FD to avoid leaking partial secrets without issuing
-	// a pathname-based remove that could race with a concurrent replacement.
+	// Fallback only for filesystems that do not support hard links: re-verify
+	// snapshot immediately before exclusive creation with O_CREATE|O_EXCL at 0600.
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			return err
+		}
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -154,8 +159,13 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePub
 	failed := true
 	defer func() {
 		if failed {
-			_ = f.Truncate(0)
-			_ = f.Close()
+			truncErr := f.Truncate(0)
+			closeErr := f.Close()
+			if truncErr != nil && retErr != nil {
+				retErr = fmt.Errorf("%w (truncate cleanup failed: %v)", retErr, truncErr)
+			} else if closeErr != nil && retErr != nil {
+				retErr = fmt.Errorf("%w (close failed: %v)", retErr, closeErr)
+			}
 		}
 	}()
 	if _, err := f.WriteString(content); err != nil {

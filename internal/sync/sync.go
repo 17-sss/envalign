@@ -185,45 +185,44 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 			}
 
 			// Key missing in target: use override if supplied (interactive mode), else template default.
+			// Share effective export prefix and inline comment selection across both branches
+			// so templates with duplicate active keys stay idempotent even under direct API calls.
+			effective := templateActiveKeys[entry.Key]
+			exportPrefix := entry.ExportPrefix
+			if exportPrefix == "" {
+				exportPrefix = effective.ExportPrefix
+			}
+			inlineComment := effective.InlineComment
+			if inlineComment == "" {
+				inlineComment = entry.InlineComment
+			}
 			if overrideVal, hasOverride := opts.Overrides[entry.Key]; hasOverride {
 				rawVal, quote := FormatInteractiveValue(overrideVal)
 				rendered := dotenv.RenderAssignment(
 					entry.Indent,
-					entry.ExportPrefix,
+					exportPrefix,
 					entry.Key,
 					entry.AssignOp,
 					rawVal,
 					quote,
-					entry.InlineComment,
+					inlineComment,
 				)
 				outEntry := dotenv.Entry{
 					Kind:          dotenv.KindAssignment,
 					Line:          entry.Line,
 					Raw:           rendered,
 					Indent:        entry.Indent,
-					ExportPrefix:  entry.ExportPrefix,
+					ExportPrefix:  exportPrefix,
 					Key:           entry.Key,
 					AssignOp:      entry.AssignOp,
 					RawValue:      rawVal,
 					Value:         overrideVal,
 					Quote:         quote,
-					InlineComment: entry.InlineComment,
+					InlineComment: inlineComment,
 				}
 				out.Entries = append(out.Entries, outEntry)
 				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask, templateInlineComments))
 			} else {
-				// Render newly added template assignments through the same structured path
-				// used on subsequent runs (using last-wins effective entry if the template
-				// contains duplicates) so the first sync and repeated syncs stay idempotent.
-				effective := templateActiveKeys[entry.Key]
-				exportPrefix := entry.ExportPrefix
-				if exportPrefix == "" {
-					exportPrefix = effective.ExportPrefix
-				}
-				inlineComment := effective.InlineComment
-				if inlineComment == "" {
-					inlineComment = entry.InlineComment
-				}
 				rendered := dotenv.RenderAssignment(
 					entry.Indent,
 					exportPrefix,

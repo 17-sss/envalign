@@ -301,7 +301,9 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode, nil); err != nil {
+			if err := writeFileAtomic(backupPath, p.targetRaw, backupFileMode, func() error {
+				return verifyTargetSnapshot(p.snapshot)
+			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
 				return ExitError
 			}
@@ -341,7 +343,10 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 
 func buildTargetJobs(opts cliOptions) ([]targetJob, string, error) {
 	if opts.configPath != "" {
-		resolvedConfig := cfgpkg.ResolvePath(opts.dir, opts.configPath)
+		resolvedConfig, err := cfgpkg.ResolvePath(opts.dir, opts.configPath)
+		if err != nil {
+			return nil, "", err
+		}
 		jobs, err := loadConfigJobs(resolvedConfig, opts)
 		return jobs, resolvedConfig, err
 	}
