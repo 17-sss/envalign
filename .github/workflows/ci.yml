@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   # Unrelated label events must not cancel the running validation.
-  group: envkeep-ci-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:skip' && github.run_id || 'check' }}
+  group: envalign-ci-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:skip' && github.run_id || 'check' }}
   cancel-in-progress: true
 
 jobs:
@@ -40,4 +40,4 @@ jobs:
       - name: Test Go packages
         run: go test -race ./...
       - name: Build CLI binary
-        run: go build ./cmd/envkeep
+        run: go build ./cmd/envalign

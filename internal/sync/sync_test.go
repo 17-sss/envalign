@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/17-sss/envkeep/internal/dotenv"
+	"github.com/17-sss/envalign/internal/dotenv"
 )
 
 func mustParse(t *testing.T, src string) *dotenv.Document {

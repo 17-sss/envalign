@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/17-sss/envkeep/internal/dotenv"
+	"github.com/17-sss/envalign/internal/dotenv"
 )
 
 // ExtraSectionHeader marks target-only keys preserved at the bottom of the output.

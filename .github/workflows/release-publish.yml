@@ -1,4 +1,4 @@
-name: Publish Envkeep Release
+name: Publish Envalign Release
 
 on:
   push:
@@ -15,7 +15,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: envkeep-release-main
+  group: envalign-release-main
   queue: max
   cancel-in-progress: false
 

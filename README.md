@@ -1,8 +1,8 @@
-# Envkeep
+# Envalign
 
 **English** | [한국어](docs/readme/README.ko.md) | [日本語](docs/readme/README.ja.md) | [简体中文](docs/readme/README.zh-CN.md) | [Español](docs/readme/README.es.md)
 
-Envkeep is a Go CLI that synchronizes and checks gitignored local env files (such as `.env` or `.env.local`) against an updated template (such as `.env.example`, `.env.sample`, or `.env.template`) without losing existing values, quotes, multiline entries, or comments.
+Envalign is a Go CLI that synchronizes and checks gitignored local env files (such as `.env` or `.env.local`) against an updated template (such as `.env.example`, `.env.sample`, or `.env.template`) without losing existing values, quotes, multiline entries, or comments.
 
 - **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template are kept under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`.
 - **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
@@ -13,7 +13,7 @@ Envkeep is a Go CLI that synchronizes and checks gitignored local env files (suc
 Go 1.23 or later is required. From the repository root, build the binary and run a disposable example.
 
 ```sh
-go build -o ./bin/envkeep ./cmd/envkeep
+go build -o ./bin/envalign ./cmd/envalign
 
 tmp=$(mktemp -d)
 cat <<'EOF' > "$tmp/.env.example"
@@ -29,8 +29,8 @@ REDIS_URL=redis://127.0.0.1:6379
 OLD_SECRET=keep-me
 EOF
 
-./bin/envkeep --dir "$tmp" --dry-run
-./bin/envkeep --dir "$tmp" --backup
+./bin/envalign --dir "$tmp" --dry-run
+./bin/envalign --dir "$tmp" --backup
 ```
 
 `--dry-run` leaves files untouched and reports that `NEW_FLAG` would be added and `OLD_SECRET` would be kept in the extra section. Running with `--backup` saves the original file to `$tmp/.env.bak` and atomically updates `$tmp/.env`:
@@ -44,16 +44,16 @@ Remove the temporary directory when done (`rm -rf "$tmp"`).
 
 ## File auto-detection and flags
 
-When template and target paths are omitted, Envkeep checks `--dir` (default `.`) for:
+When template and target paths are omitted, Envalign checks `--dir` (default `.`) for:
 
 - **Templates**: `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
 - **Targets**: `.env`, `.env.local` (defaults to `.env` when neither exists)
 
-If more than one candidate matches, Envkeep exits with an error instead of guessing. Pass explicit positional paths (`<template> <target>`) or `-t`/`-o`:
+If more than one candidate matches, Envalign exits with an error instead of guessing. Pass explicit positional paths (`<template> <target>`) or `-t`/`-o`:
 
 ```sh
-./bin/envkeep .env.template .env.local
-./bin/envkeep sync --template .env.sample --target .env.local --backup
+./bin/envalign .env.template .env.local
+./bin/envalign sync --template .env.sample --target .env.local --backup
 ```
 
 | Flag | Description |
@@ -62,23 +62,23 @@ If more than one candidate matches, Envkeep exits with an error instead of guess
 | `-o, --target <path>` | Target local env file path |
 | `-d, --dir <path>` | Working directory for resolution and auto-detection (default `.`) |
 | `-n, --dry-run` | Preview changes without modifying files |
-| `-c, --check` | Check sync status without modifying files (same as `envkeep check`) |
+| `-c, --check` | Check sync status without modifying files (same as `envalign check`) |
 | `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
 | `--prune` | Remove target-only keys instead of preserving them in the extra section |
 | `-b, --backup` | Write `<target>.bak` before overwriting an existing target |
 | `-i, --interactive` | Prompt on stdin for values of newly added keys |
-| `-v, --version` | Print embedded `VERSION` (same as `envkeep version`) |
+| `-v, --version` | Print embedded `VERSION` (same as `envalign version`) |
 
 ## Git hooks and CI (`check`)
 
-`envkeep check` exits `0` when in sync, `1` when required keys or the target file are missing (or extra keys exist under `--strict`), and `2` on usage, parse, or I/O errors. Wire it directly into `lefthook`, `husky`, or CI:
+`envalign check` exits `0` when in sync, `1` when required keys or the target file are missing (or extra keys exist under `--strict`), and `2` on usage, parse, or I/O errors. Wire it directly into `lefthook`, `husky`, or CI:
 
 ```yaml
 # lefthook.yml
 post-merge:
   commands:
-    envkeep:
-      run: envkeep check
+    envalign:
+      run: envalign check
 ```
 
 ## Local verification

@@ -1,4 +1,4 @@
-package envkeep
+package envalign
 
 import (
 	_ "embed"
@@ -11,7 +11,7 @@ var embeddedVersion string
 // BuildVersion may be overridden at build time with -ldflags.
 var BuildVersion string
 
-// Version returns the canonical SemVer string for envkeep without a leading "v".
+// Version returns the canonical SemVer string for envalign without a leading "v".
 func Version() string {
 	if v := strings.TrimSpace(BuildVersion); v != "" {
 		return strings.TrimPrefix(v, "v")

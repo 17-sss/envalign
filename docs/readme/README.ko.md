@@ -1,8 +1,8 @@
-# Envkeep
+# Envalign
 
 [English](../../README.md) | **한국어** | [日本語](./README.ja.md) | [简体中文](./README.zh-CN.md) | [Español](./README.es.md)
 
-Envkeep은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었을 때, `.gitignore`에 포함된 로컬 `.env`(또는 `.env.local`)의 기존 값·따옴표·멀티라인·주석을 보존하면서 안전하게 동기화하고 검증하는 Go CLI입니다.
+Envalign은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었을 때, `.gitignore`에 포함된 로컬 `.env`(또는 `.env.local`)의 기존 값·따옴표·멀티라인·주석을 보존하면서 안전하게 동기화하고 검증하는 Go CLI입니다.
 
 - **안전 우선 기본값**: 로컬에 이미 있는 키의 값(의도적으로 비워둔 `KEY=` 포함)은 덮어쓰지 않고, 템플릿에서 사라진 키도 `--prune`을 명시하지 않으면 파일 하단 `# --- Extra / Deprecated (not in template) ---` 섹션에 보존합니다.
 - **무손실 파싱**: 값 내부 `=`, 쌍따옴표/홑따옴표/백틱 멀티라인 값(PEM 키 등), 인라인 주석, 템플릿에 주석 처리된 옵션 키(`# REDIS_URL=...`)의 활성 값 인플레이스 유지, CRLF/BOM을 보존합니다.
@@ -13,7 +13,7 @@ Envkeep은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었�
 Go 1.23 이상이 필요합니다. 저장소 루트에서 바이너리를 빌드한 뒤 임시 디렉터리에서 바로 동작을 확인할 수 있습니다.
 
 ```sh
-go build -o ./bin/envkeep ./cmd/envkeep
+go build -o ./bin/envalign ./cmd/envalign
 
 tmp=$(mktemp -d)
 cat <<'EOF' > "$tmp/.env.example"
@@ -29,8 +29,8 @@ REDIS_URL=redis://127.0.0.1:6379
 OLD_SECRET=keep-me
 EOF
 
-./bin/envkeep --dir "$tmp" --dry-run
-./bin/envkeep --dir "$tmp" --backup
+./bin/envalign --dir "$tmp" --dry-run
+./bin/envalign --dir "$tmp" --backup
 ```
 
 `--dry-run`은 파일을 수정하지 않고 추가될 키(`NEW_FLAG`)와 하단 섹션에 유지될 키(`OLD_SECRET`)를 미리 보여줍니다. 이어서 `--backup`으로 실행하면 원본을 `$tmp/.env.bak`에 백업하고 `$tmp/.env`를 원자적으로 갱신합니다.
@@ -52,8 +52,8 @@ EOF
 후보가 2개 이상 발견되면 임의로 덮어쓰지 않고 오류를 반환합니다. 이 경우 위치 인자(`<template> <target>`)나 `-t`/`-o` 플래그로 명시합니다.
 
 ```sh
-./bin/envkeep .env.template .env.local
-./bin/envkeep sync --template .env.sample --target .env.local --backup
+./bin/envalign .env.template .env.local
+./bin/envalign sync --template .env.sample --target .env.local --backup
 ```
 
 | 플래그 | 설명 |
@@ -62,23 +62,23 @@ EOF
 | `-o, --target <path>` | 동기화 대상 로컬 환경 파일 경로 |
 | `-d, --dir <path>` | 상대 경로·자동 탐지 기준 디렉터리 (기본 `.`) |
 | `-n, --dry-run` | 파일을 수정하지 않고 변경 요약만 출력 |
-| `-c, --check` | 파일을 수정하지 않고 누락 키·타겟 부재 여부를 검사 (`envkeep check`와 동일) |
+| `-c, --check` | 파일을 수정하지 않고 누락 키·타겟 부재 여부를 검사 (`envalign check`와 동일) |
 | `--strict` | `check` 모드에서 템플릿에 없는 extra 키도 실패(종료 코드 `1`)로 처리 |
 | `--prune` | 템플릿에 없는 키를 하단 섹션에 남기지 않고 제거 |
 | `-b, --backup` | 기존 타겟을 덮어쓰기 전에 `<target>.bak` 생성 |
 | `-i, --interactive` | 새로 추가되는 키의 값을 표준 입력으로 프롬프트 |
-| `-v, --version` | 내장된 `VERSION` 기준 버전 출력 (`envkeep version`과 동일) |
+| `-v, --version` | 내장된 `VERSION` 기준 버전 출력 (`envalign version`과 동일) |
 
 ## Git 훅 및 CI 연동 (`check`)
 
-`envkeep check`는 정상일 때 `0`, 누락 키나 타겟 파일 부재가 감지되면(또는 `--strict` 시 extra 키가 있으면) `1`, 인자·파싱·파일 오류일 때 `2`를 반환합니다. `lefthook`, `husky`, CI에 한 줄로 연결할 수 있습니다.
+`envalign check`는 정상일 때 `0`, 누락 키나 타겟 파일 부재가 감지되면(또는 `--strict` 시 extra 키가 있으면) `1`, 인자·파싱·파일 오류일 때 `2`를 반환합니다. `lefthook`, `husky`, CI에 한 줄로 연결할 수 있습니다.
 
 ```yaml
 # lefthook.yml
 post-merge:
   commands:
-    envkeep:
-      run: envkeep check
+    envalign:
+      run: envalign check
 ```
 
 ## 로컬 검증

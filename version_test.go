@@ -1,4 +1,4 @@
-package envkeep
+package envalign
 
 import (
 	"os"
