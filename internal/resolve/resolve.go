@@ -53,7 +53,7 @@ func Resolve(opts Options) (Paths, error) {
 		return Paths{}, err
 	}
 
-	same, err := isSamePath(templatePath, targetPath)
+	same, err := SamePath(templatePath, targetPath)
 	if err != nil {
 		return Paths{}, err
 	}
@@ -155,7 +155,8 @@ func joinIfRelative(dir, path string) string {
 	return filepath.Join(dir, path)
 }
 
-func isSamePath(a, b string) (bool, error) {
+// SamePath reports whether two paths refer to the same file (accounting for symlinks and relative paths).
+func SamePath(a, b string) (bool, error) {
 	absA, err := filepath.Abs(a)
 	if err != nil {
 		return false, err
