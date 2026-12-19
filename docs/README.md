@@ -20,12 +20,15 @@ The maintenance and release references below are in Korean.
 | `internal/resolve` | 템플릿·타겟 경로 해석 및 모호성·동일 파일 차단 |
 | `internal/cli` | 인자 파싱, 출력 포맷팅, 원자적 파일 쓰기·백업 |
 | `version.go` | 루트 [VERSION](../VERSION) 임베딩 및 `-ldflags` 오버라이드 |
+| `bin/envalign.js`, `scripts/npm-runtime.mjs`, `scripts/install.mjs` | npm 래퍼 진입점 및 `SHA256SUMS` 검증 기반 바이너리 다운로더 |
+| `scripts/build-release-assets.mjs`, `scripts/verify-release-assets.mjs`, `scripts/pack-check.mjs` | 6개 플랫폼 릴리스 아카이브 빌드, 에셋 검증, npm 타르볼 계약 검사 |
 
 ## Maintenance / 유지보수
 
 - `go vet ./...` — Go 정적 검사
 - `go test -race ./...` — 파서·동기화·탐지·CLI 전체 테스트
-- `node --test tests/release.test.mjs` — PR 라벨·버전·워크플로 자동화 테스트
-- [릴리스 관리](release-management.md) — PR 라벨 정책, `VERSION` 갱신, `vX.Y.Z` 태그·Release 자동화, `ci:skip`
+- `node --test tests/*.test.mjs` — PR 라벨·버전·릴리스·npm 래퍼 종단 간 테스트
+- `node scripts/pack-check.mjs` — npm 배포 타르볼 파일 목록 및 실행 권한 검사
+- [릴리스 관리](release-management.md) — PR 라벨 정책, `VERSION`/`package.json` 동기화, 6개 플랫폼 바이너리 릴리스, OIDC npm 배포, `ci:skip`
 - [작업 지침](../AGENTS.md) — 설계 원칙, 다국어 문서 규칙, Git 브랜치·커밋 규칙
 - [라이선스](../LICENSE) — MIT License

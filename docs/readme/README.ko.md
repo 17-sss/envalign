@@ -8,9 +8,32 @@ Envalign은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었�
 - **무손실 파싱**: 값 내부 `=`, 쌍따옴표/홑따옴표/백틱 멀티라인 값(PEM 키 등), 인라인 주석, 템플릿에 주석 처리된 옵션 키(`# REDIS_URL=...`)의 활성 값 인플레이스 유지, CRLF/BOM을 보존합니다.
 - **시크릿 출력 금지**: 요약·`--dry-run`·`check` 출력에는 키 이름과 개수만 표시하고 기존 로컬 값은 출력하지 않습니다.
 
+## 설치
+
+환경에 맞는 설치 경로를 선택할 수 있습니다(공개 배포 이후에는 별도 빌드 없이 npm·`go install`로 바로 실행됩니다).
+
+- **npm / npx** (Node.js 18 이상, GitHub Releases의 macOS/Linux/Windows `amd64`/`arm64` 사전 빌드 바이너리를 내려받아 `SHA256SUMS` 검증 후 실행):
+
+  ```sh
+  npx envalign --dry-run
+  npm install -g envalign
+  ```
+
+- **Go** (Go 1.23 이상):
+
+  ```sh
+  go install github.com/17-sss/envalign/cmd/envalign@latest
+  ```
+
+- **소스에서 빌드** (로컬 체크아웃에서 바로 실행 가능):
+
+  ```sh
+  go build -o ./bin/envalign ./cmd/envalign
+  ```
+
 ## 첫 동기화 실행하기
 
-Go 1.23 이상이 필요합니다. 저장소 루트에서 바이너리를 빌드한 뒤 임시 디렉터리에서 바로 동작을 확인할 수 있습니다.
+저장소 루트에서 바이너리를 빌드한 뒤(전역 설치했다면 `envalign`으로 실행) 임시 디렉터리에서 바로 동작을 확인할 수 있습니다.
 
 ```sh
 go build -o ./bin/envalign ./cmd/envalign
@@ -86,7 +109,8 @@ post-merge:
 ```sh
 go vet ./...
 go test -race ./...
-node --test tests/release.test.mjs
+node --test tests/*.test.mjs
+node scripts/pack-check.mjs
 ```
 
 [문서 목록](../README.md) | [릴리스 관리](../release-management.md) | [작업 지침](../../AGENTS.md) | [라이선스](../../LICENSE)

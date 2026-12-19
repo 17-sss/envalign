@@ -6,21 +6,31 @@ import {join, resolve} from 'node:path';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {
-  RELEASE_LABELS, VERSION_PATH, assertMergedPullRequest, assertPullRequestVersions,
-  assertVersionCommit, bumpVersion, compareVersions, formatTag, loadReleaseState,
-  parseTagVersion, parseVersion, parseVersionFile, publishRelease, releaseDecision, releaseSubject,
+  PACKAGE_JSON_PATH, RELEASE_LABELS, VERSION_PATH, assertMergedPullRequest,
+  assertPullRequestVersions, assertVersionCommit, bumpVersion, compareVersions,
+  formatTag, loadReleaseState, parsePackageJson, parseTagVersion, parseVersion,
+  parseVersionFile, publishRelease, releaseDecision, releaseSubject, updatePackageJsonVersion,
 } from '../scripts/release-versioning.mjs';
 import {GitHubApiClient, GitHubApiError, collectPaginated} from '../scripts/github-api.mjs';
 
-function reader(version = '0.2.3') {
+function makePackageJson(version = '0.2.3', extra = {}) {
+  return `${JSON.stringify({name: 'envalign', version, ...extra}, null, 2)}\n`;
+}
+
+function reader(version = '0.2.3', packageVersion = version, extra = {}) {
   return (path) => {
-    assert.equal(path, VERSION_PATH);
-    return `${version}\n`;
+    if (path === VERSION_PATH) {
+      return `${version}\n`;
+    }
+    if (path === PACKAGE_JSON_PATH) {
+      return packageVersion === null ? null : makePackageJson(packageVersion, extra);
+    }
+    throw new Error(`Unexpected path: ${path}`);
   };
 }
 
-function state(version) {
-  return loadReleaseState(reader(version));
+function state(version, packageVersion = version) {
+  return loadReleaseState(reader(version, packageVersion));
 }
 
 function fakeClient({tag = null, release = null} = {}) {
@@ -53,11 +63,16 @@ test('SemVer bumps, tag formatting, ordering and invalid versions', () => {
   assert.throws(() => bumpVersion('9007199254740991.0.0', 'major'));
 });
 
-test('VERSION file parsing rejects malformed content', () => {
+test('VERSION and package.json parsing reject malformed content', () => {
   assert.equal(parseVersionFile('0.0.0\n'), '0.0.0');
   assert.equal(parseVersionFile('1.2.3'), '1.2.3');
   for (const invalid of ['', '\n', 'v0.1.0\n', '0.1.0\n\n', ' 0.1.0\n', '0.1.0\r\n']) {
     assert.throws(() => parseVersionFile(invalid));
+  }
+  assert.equal(parsePackageJson(makePackageJson('0.2.0')).version, '0.2.0');
+  assert.equal(updatePackageJsonVersion(makePackageJson('0.2.0'), '0.3.0'), makePackageJson('0.3.0'));
+  for (const invalid of ['not json', '[]', '{"version":"v0.2.0"}', '{}']) {
+    assert.throws(() => parsePackageJson(invalid));
   }
 });
 
@@ -71,10 +86,13 @@ test('exactly one release decision, with unrelated labels allowed', () => {
   }
 });
 
-test('PR version edits and non-none initial VERSION registration are blocked', () => {
-  const base = state('0.2.3');
-  assertPullRequestVersions({base, current: state('0.2.3'), decision: 'patch'});
-  assert.throws(() => assertPullRequestVersions({base, current: state('0.2.4'), decision: 'patch'}));
+test('PR version edits, package.json drift and non-none initial VERSION registration are blocked', () => {
+  const base = state('0.2.3', '0.2.3');
+  assertPullRequestVersions({base, current: state('0.2.3', '0.2.3'), decision: 'patch'});
+  assertPullRequestVersions({base: state('0.2.3', null), current: state('0.2.3', '0.2.3'), decision: 'minor'});
+  assert.throws(() => assertPullRequestVersions({base, current: state('0.2.4', '0.2.4'), decision: 'patch'}));
+  assert.throws(() => assertPullRequestVersions({base, current: state('0.2.3', '0.2.4'), decision: 'patch'}));
+  assert.throws(() => assertPullRequestVersions({base: state('0.2.3', null), current: state('0.2.3', '0.2.4'), decision: 'minor'}));
   assert.throws(() => assertPullRequestVersions({base: null, current: base, decision: 'patch'}));
   assertPullRequestVersions({base: null, current: base, decision: 'none'});
 });
@@ -91,19 +109,33 @@ test('merged PR identity and release commit subject are checked', () => {
   }
 });
 
-test('publish commit changes only VERSION by one SemVer step', () => {
-  const options = {
-    before: state('0.2.3'),
-    after: state('0.2.4'),
+test('publish commit validates synchronized VERSION and package.json bumps and legacy VERSION-only commits', () => {
+  const legacyOptions = {
+    before: state('0.2.3', null),
+    after: state('0.2.4', null),
     changedPaths: [VERSION_PATH],
-    readBefore: reader('0.2.3'),
-    readAfter: reader('0.2.4'),
+    readBefore: reader('0.2.3', null),
+    readAfter: reader('0.2.4', null),
   };
-  assertVersionCommit(options);
-  assert.throws(() => assertVersionCommit({...options, changedPaths: [VERSION_PATH, 'README.md']}));
-  assert.throws(() => assertVersionCommit({...options, changedPaths: []}));
-  assert.throws(() => assertVersionCommit({...options, after: state('0.2.5')}));
-  assert.throws(() => assertVersionCommit({...options, readAfter: () => '0.2.4'}));
+  assertVersionCommit(legacyOptions);
+  assert.throws(() => assertVersionCommit({...legacyOptions, changedPaths: [VERSION_PATH, 'README.md']}));
+  assert.throws(() => assertVersionCommit({...legacyOptions, changedPaths: []}));
+  assert.throws(() => assertVersionCommit({...legacyOptions, after: state('0.2.5', null)}));
+  assert.throws(() => assertVersionCommit({...legacyOptions, readAfter: () => '0.2.4'}));
+
+  const syncedOptions = {
+    before: state('0.2.3', '0.2.3'),
+    after: state('0.2.4', '0.2.4'),
+    changedPaths: [VERSION_PATH, PACKAGE_JSON_PATH],
+    readBefore: reader('0.2.3', '0.2.3'),
+    readAfter: reader('0.2.4', '0.2.4'),
+  };
+  assertVersionCommit(syncedOptions);
+  assert.throws(() => assertVersionCommit({...syncedOptions, changedPaths: [VERSION_PATH]}));
+  assert.throws(() => assertVersionCommit({
+    ...syncedOptions,
+    readAfter: reader('0.2.4', '0.2.4', {description: 'sneaky change'}),
+  }));
 });
 
 test('tag collision is fatal before any writes', async () => {
@@ -169,6 +201,7 @@ function integrationFixture(t) {
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const bare = join(root, 'remote.git');
   const cwd = join(root, 'checkout');
+  const outputPath = join(root, 'github-output.txt');
   const runGit = (...args) => execFileSync('git', args, {cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']}).trim();
   mkdirSync(cwd);
   execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], {stdio: 'ignore'});
@@ -181,6 +214,7 @@ function integrationFixture(t) {
     cpSync(resolve('scripts', name), join(cwd, 'scripts', name));
   }
   writeFileSync(join(cwd, VERSION_PATH), '0.2.3\n');
+  writeFileSync(join(cwd, PACKAGE_JSON_PATH), makePackageJson('0.2.3'));
   runGit('add', '.');
   runGit('commit', '-m', 'chore: baseline');
   const base = runGit('rev-parse', 'HEAD');
@@ -241,26 +275,38 @@ process.stdout.write(JSON.stringify(result));
     GITHUB_EVENT_NAME: 'push',
     GITHUB_REF: 'refs/heads/main',
     GITHUB_SHA: merge,
+    GITHUB_OUTPUT: outputPath,
   };
   delete env.GITHUB_EVENT_PATH;
   return {
     root,
     cwd,
+    outputPath,
     runGit,
     merge,
     data,
     save,
     github: () => JSON.parse(readFileSync(dataPath, 'utf8')),
-    run: (args = ['publish'], extraEnv = {}) => execFileSync(process.execPath, ['scripts/release.mjs', ...args], {
-      cwd,
-      env: {...env, ...extraEnv},
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }),
+    outputs: () => {
+      const raw = readFileSync(outputPath, 'utf8').trim();
+      return Object.fromEntries(raw.split('\n').filter(Boolean).map((line) => {
+        const index = line.indexOf('=');
+        return [line.slice(0, index), line.slice(index + 1)];
+      }));
+    },
+    run: (args = ['publish'], extraEnv = {}) => {
+      writeFileSync(outputPath, '');
+      return execFileSync(process.execPath, ['scripts/release.mjs', ...args], {
+        cwd,
+        env: {...env, ...extraEnv},
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    },
   };
 }
 
-test('real git integration: merged release bumps VERSION, tags vX.Y.Z and retry does not bump again', (t) => {
+test('real git integration: merged release bumps VERSION and package.json, outputs metadata, and retry does not bump again', (t) => {
   const fixture = integrationFixture(t);
   fixture.run();
   const sha = fixture.runGit('rev-parse', 'HEAD');
@@ -269,25 +315,35 @@ test('real git integration: merged release bumps VERSION, tags vX.Y.Z and retry 
   assert.equal(fixture.github().tagName, 'refs/tags/v0.2.4');
   assert.equal(fixture.github().release.tag_name, 'v0.2.4');
   assert.equal(readFileSync(join(fixture.cwd, VERSION_PATH), 'utf8'), '0.2.4\n');
+  assert.equal(JSON.parse(readFileSync(join(fixture.cwd, PACKAGE_JSON_PATH), 'utf8')).version, '0.2.4');
+  assert.deepEqual(fixture.outputs(), {
+    published: 'true',
+    tag: 'v0.2.4',
+    version: '0.2.4',
+    sha,
+  });
   fixture.run();
   fixture.run(['publish', '--pr', '42']);
   assert.equal(fixture.runGit('rev-parse', 'HEAD'), sha);
   assert.equal(fixture.github().tagWrites, 1);
   assert.equal(fixture.github().releaseWrites, 1);
+  assert.equal(fixture.outputs().published, 'true');
 });
 
-test('real git integration: release:none and direct pushes create no artifacts', (t) => {
+test('real git integration: release:none and direct pushes create no artifacts and output published=false', (t) => {
   const fixture = integrationFixture(t);
   fixture.data.pr.labels = [{name: 'release:none'}];
   fixture.save();
   fixture.run();
   assert.equal(fixture.runGit('rev-parse', 'HEAD'), fixture.merge);
   assert.equal(fixture.github().tagWrites, 0);
+  assert.equal(fixture.outputs().published, 'false');
   fixture.data.pr.labels = [{name: 'release:patch'}];
   fixture.data.direct = true;
   fixture.save();
   fixture.run();
   assert.equal(fixture.github().tagWrites, 0);
+  assert.equal(fixture.outputs().published, 'false');
 });
 
 test('real git integration: local publication and dirty Actions checkout are refused', (t) => {
@@ -324,34 +380,55 @@ test('real git integration: rejected push retries without a duplicate bump', (t)
   assert.equal(fixture.runGit('log', '--format=%s').split('\n').filter((subject) => subject === releaseSubject(42)).length, 1);
 });
 
-test('real git integration: PR checks reject manual VERSION edits and defer stale label events', (t) => {
+test('real git integration: PR checks reject manual VERSION or package.json edits and defer stale label events', (t) => {
   const fixture = integrationFixture(t);
   fixture.run(['check', '--pr', '42']);
   writeFileSync(join(fixture.cwd, VERSION_PATH), '0.2.4\n');
   assert.throws(() => fixture.run(['check', '--pr', '42']));
+  writeFileSync(join(fixture.cwd, VERSION_PATH), '0.2.3\n');
+  writeFileSync(join(fixture.cwd, PACKAGE_JSON_PATH), makePackageJson('0.2.4'));
+  assert.throws(() => fixture.run(['check', '--pr', '42']));
+  writeFileSync(join(fixture.cwd, PACKAGE_JSON_PATH), makePackageJson('0.2.3'));
   const eventPath = join(fixture.root, 'event.json');
   writeFileSync(eventPath, JSON.stringify({pull_request: {...fixture.data.pr, labels: []}}));
   const output = fixture.run(['check', '--pr', '42'], {GITHUB_EVENT_PATH: eventPath});
   assert.match(output, /Superseded PR event/u);
 });
 
-test('real VERSION file and workflows preserve release automation boundaries', () => {
+test('real VERSION, package.json and workflows preserve release automation boundaries', () => {
   const current = loadReleaseState();
   assert.equal(parseVersion(current.version).length, 3);
+  assert.equal(current.packageVersion, current.version);
+
   const publish = readFileSync('.github/workflows/release-publish.yml', 'utf8');
   assert.match(publish, /queue: max/u);
   assert.match(publish, /cancel-in-progress: false/u);
   assert.match(publish, /contents: write/u);
   assert.match(publish, /node scripts\/release\.mjs publish/u);
+  assert.match(publish, /node scripts\/build-release-assets\.mjs/u);
+  assert.match(publish, /gh release upload "\$\{\{? ?RELEASE_TAG ?\}\}?" dist\/release\/\* --clobber/u);
+  assert.match(publish, /node scripts\/verify-release-assets\.mjs/u);
+
+  const npmPublish = readFileSync('.github/workflows/publish-npm.yml', 'utf8');
+  assert.match(npmPublish, /contents: read/u);
+  assert.match(npmPublish, /id-token: write/u);
+  assert.match(npmPublish, /npm publish --access public --provenance/u);
+  assert.match(npmPublish, /node scripts\/verify-release-assets\.mjs/u);
+  assert.match(npmPublish, /node scripts\/pack-check\.mjs/u);
+  assert.doesNotMatch(npmPublish, /NPM_TOKEN/u);
+
   const check = readFileSync('.github/workflows/release-check.yml', 'utf8');
   assert.match(check, /contents: read/u);
   assert.doesNotMatch(check, /pull_request_target/u);
   assert.match(check, /synchronize, labeled, unlabeled, reopened/u);
+
   const labels = readFileSync('.github/workflows/release-labels.yml', 'utf8');
   assert.match(labels, /issues: write/u);
   assert.match(labels, /node scripts\/release-labels\.mjs --apply/u);
+
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
-  assert.match(ci, /node --test tests\/release\.test\.mjs/u);
+  assert.match(ci, /node --test tests\/\*\.test\.mjs/u);
+  assert.match(ci, /node scripts\/pack-check\.mjs/u);
   assert.match(ci, /go vet \.\/\.\.\./u);
   assert.match(ci, /go test -race \.\/\.\.\./u);
   assert.match(ci, /go build \.\/cmd\/envalign/u);

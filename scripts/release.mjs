@@ -1,11 +1,12 @@
 import {execFileSync} from 'node:child_process';
-import {readFileSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {GitHubApiClient, collectPaginated} from './github-api.mjs';
 import {
-  VERSION_PATH, assertMergedPullRequest, assertPullRequestVersions, assertVersionCommit,
-  bumpVersion, loadReleaseState, publishRelease, releaseDecision, releaseSubject,
+  PACKAGE_JSON_PATH, VERSION_PATH, assertMergedPullRequest, assertPullRequestVersions,
+  assertVersionCommit, bumpVersion, loadReleaseState, publishRelease, releaseDecision,
+  releaseSubject, updatePackageJsonVersion,
 } from './release-versioning.mjs';
 
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -15,10 +16,21 @@ function git(...args) {
 }
 
 function readWorktree(path) {
-  return readFileSync(resolve(repositoryRoot, path), 'utf8');
+  const fullPath = resolve(repositoryRoot, path);
+  if (path !== VERSION_PATH && !existsSync(fullPath)) {
+    return null;
+  }
+  return readFileSync(fullPath, 'utf8');
+}
+
+function hasAt(ref, path) {
+  return git('ls-tree', '--name-only', ref, '--', path) === path;
 }
 
 function readAt(ref, path) {
+  if (path !== VERSION_PATH && !hasAt(ref, path)) {
+    return null;
+  }
   return execFileSync('git', ['show', `${ref}:${path}`], {
     cwd: repositoryRoot,
     encoding: 'utf8',
@@ -28,11 +40,19 @@ function readAt(ref, path) {
 
 function stateAt(ref, allowMissing = false) {
   git('rev-parse', '--verify', `${ref}^{commit}`);
-  const exists = git('ls-tree', '--name-only', ref, '--', VERSION_PATH) === VERSION_PATH;
-  if (!exists && allowMissing) {
+  if (!hasAt(ref, VERSION_PATH) && allowMissing) {
     return null;
   }
   return loadReleaseState((path) => readAt(ref, path));
+}
+
+function writeGithubOutputs(values) {
+  const outputPath = process.env.GITHUB_OUTPUT;
+  if (!outputPath) {
+    return;
+  }
+  const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`);
+  appendFileSync(outputPath, `${lines.join('\n')}\n`);
 }
 
 function assertAncestor(ancestor, descendant) {
@@ -113,6 +133,12 @@ async function validateAndPublish(client, pr, sha) {
   });
   const releases = await collectPaginated((page, perPage) => client.listReleases(page, perPage));
   const tag = await publishRelease({client, version: after.version, sha, number: pr.number, releases});
+  writeGithubOutputs({
+    published: 'true',
+    tag,
+    version: after.version,
+    sha,
+  });
   console.log(`Published or verified ${tag} at ${sha}.`);
 }
 
@@ -134,13 +160,20 @@ async function releaseMergedPullRequest(client, pr, mergeSha) {
       return;
     }
     if (decision === 'none') {
+      writeGithubOutputs({published: 'false'});
       console.log('release:none: no version commit, tag or Release.');
       return;
     }
     const current = loadReleaseState(readWorktree);
     const next = bumpVersion(current.version, decision);
+    const filesToStage = [VERSION_PATH];
     writeFileSync(resolve(repositoryRoot, VERSION_PATH), `${next}\n`);
-    git('add', '--', VERSION_PATH);
+    const packageRaw = readWorktree(PACKAGE_JSON_PATH);
+    if (packageRaw !== null) {
+      writeFileSync(resolve(repositoryRoot, PACKAGE_JSON_PATH), updatePackageJsonVersion(packageRaw, next));
+      filesToStage.push(PACKAGE_JSON_PATH);
+    }
+    git('add', '--', ...filesToStage);
     git('commit', '-m', releaseSubject(pr.number));
     const sha = git('rev-parse', 'HEAD');
     try {
@@ -184,6 +217,7 @@ export async function main(args = process.argv.slice(2)) {
       `/repos/${repository}/commits/${sha}/pulls?per_page=${perPage}&page=${page}`));
     pr = candidates.find((candidate) => candidate.merged_at && candidate.base?.ref === 'main' && candidate.merge_commit_sha === sha);
     if (!pr) {
+      writeGithubOutputs({published: 'false'});
       console.log('Direct push or non-merge commit; no release.');
       return;
     }

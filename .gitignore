@@ -1,7 +1,9 @@
 # Build artifacts
 /envalign
-/bin/
+/bin/envalign
 /dist/
+/vendor/
+/*.tgz
 *.exe
 *.exe~
 *.dll

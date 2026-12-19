@@ -1,0 +1,129 @@
+name: Publish npm Package
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Semver tag to publish, for example v0.3.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm-${{ github.event.inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag and version
+        id: release
+        env:
+          RAW_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          normalized_version="${RAW_TAG#v}"
+          if ! [[ "${normalized_version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "unsupported release tag: ${RAW_TAG}" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=v${normalized_version}"
+            echo "version=${normalized_version}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Check whether the release version is already on npm
+        id: registry
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          package_name="$(node -p 'JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).name')"
+
+          set +e
+          npm view "${package_name}@${RELEASE_VERSION}" version >/tmp/npm-view.stdout 2>/tmp/npm-view.stderr
+          status=$?
+          set -e
+
+          if [ "${status}" = "0" ]; then
+            published_version="$(tr -d '\n' < /tmp/npm-view.stdout)"
+            echo "version ${published_version} is already published for ${package_name}; skipping publish"
+            echo "already_published=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if grep -q "E404" /tmp/npm-view.stderr; then
+            echo "already_published=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          cat /tmp/npm-view.stderr >&2
+          exit "${status}"
+
+      - name: Verify VERSION and package.json match release tag
+        if: steps.registry.outputs.already_published != 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          file_version="$(tr -d '\n' < VERSION)"
+          pkg_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).version')"
+          if [ "${file_version}" != "${RELEASE_VERSION}" ] || [ "${pkg_version}" != "${RELEASE_VERSION}" ]; then
+            echo "Version mismatch: tag=${RELEASE_VERSION}, VERSION=${file_version}, package.json=${pkg_version}" >&2
+            exit 1
+          fi
+
+      - name: Verify GitHub Release binary assets
+        if: steps.registry.outputs.already_published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: node scripts/verify-release-assets.mjs --tag "${RELEASE_TAG}"
+
+      - name: Upgrade npm for trusted publishing
+        if: steps.registry.outputs.already_published != 'true'
+        run: npm install -g npm@11.12.1
+
+      - name: Set up Go for wrapper verification
+        if: steps.registry.outputs.already_published != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run package gate
+        if: steps.registry.outputs.already_published != 'true'
+        run: |
+          set -euo pipefail
+          node --test tests/*.test.mjs
+          node scripts/pack-check.mjs
+
+      - name: Publish to npm
+        if: steps.registry.outputs.already_published != 'true'
+        run: npm publish --access public --provenance
+
+      - name: Skip duplicate publish
+        if: steps.registry.outputs.already_published == 'true'
+        run: echo "npm already has version ${{ steps.release.outputs.version }}; nothing to publish"
