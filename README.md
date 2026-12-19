@@ -12,11 +12,11 @@ Envalign is a Go CLI that synchronizes and checks gitignored local env files (su
 
 Choose the option that fits your environment (once published publicly, npm and `go install` require no local build):
 
-- **npm / npx** (Node.js 18+; downloads the prebuilt binary for macOS/Linux/Windows `amd64`/`arm64` from GitHub Releases and verifies `SHA256SUMS`):
+- **npm / npx** (Node.js 18+; installs the `envalign` CLI by downloading the prebuilt binary for macOS/Linux/Windows `amd64`/`arm64` from GitHub Releases and verifying `SHA256SUMS`):
 
   ```sh
-  npx envalign --dry-run
-  npm install -g envalign
+  npx envalign-cli --dry-run
+  npm install -g envalign-cli
   ```
 
 - **Go** (Go 1.23+):

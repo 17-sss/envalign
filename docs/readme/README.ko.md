@@ -12,11 +12,11 @@ Envalign은 `.env.example` 같은 템플릿 환경 파일이 업데이트되었�
 
 환경에 맞는 설치 경로를 선택할 수 있습니다(공개 배포 이후에는 별도 빌드 없이 npm·`go install`로 바로 실행됩니다).
 
-- **npm / npx** (Node.js 18 이상, GitHub Releases의 macOS/Linux/Windows `amd64`/`arm64` 사전 빌드 바이너리를 내려받아 `SHA256SUMS` 검증 후 실행):
+- **npm / npx** (Node.js 18 이상, GitHub Releases의 macOS/Linux/Windows `amd64`/`arm64` 사전 빌드 바이너리를 내려받아 `SHA256SUMS` 검증 후 `envalign` 명령 제공):
 
   ```sh
-  npx envalign --dry-run
-  npm install -g envalign
+  npx envalign-cli --dry-run
+  npm install -g envalign-cli
   ```
 
 - **Go** (Go 1.23 이상):

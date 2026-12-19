@@ -12,11 +12,11 @@ Envalign es una CLI escrita en Go que sincroniza y verifica archivos `.env` loca
 
 Elige el método adecuado para tu entorno (una vez publicado públicamente, npm y `go install` no requieren compilación local):
 
-- **npm / npx** (Node.js 18+; descarga el binario precompilado para macOS/Linux/Windows `amd64`/`arm64` desde GitHub Releases y verifica `SHA256SUMS`):
+- **npm / npx** (Node.js 18+; instala el comando `envalign` descargando el binario precompilado para macOS/Linux/Windows `amd64`/`arm64` desde GitHub Releases y verificando `SHA256SUMS`):
 
   ```sh
-  npx envalign --dry-run
-  npm install -g envalign
+  npx envalign-cli --dry-run
+  npm install -g envalign-cli
   ```
 
 - **Go** (Go 1.23+):

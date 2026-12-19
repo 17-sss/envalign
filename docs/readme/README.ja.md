@@ -12,11 +12,11 @@ Envalign は、`.env.example` などのテンプレート環境ファイルが�
 
 環境に合わせてインストール方法を選択できます（公開リリース後はビルド不要で npm・`go install` から利用できます）。
 
-- **npm / npx**（Node.js 18 以上、GitHub Releases の macOS/Linux/Windows `amd64`/`arm64` 事前ビルドバイナリを取得し `SHA256SUMS` を検証して実行）:
+- **npm / npx**（Node.js 18 以上、GitHub Releases の macOS/Linux/Windows `amd64`/`arm64` 事前ビルドバイナリを取得し `SHA256SUMS` を検証して `envalign` コマンドを提供）:
 
   ```sh
-  npx envalign --dry-run
-  npm install -g envalign
+  npx envalign-cli --dry-run
+  npm install -g envalign-cli
   ```
 
 - **Go**（Go 1.23 以上）:
