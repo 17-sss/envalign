@@ -1745,6 +1745,147 @@ func TestRemoveTempIfSameRefusesNilExpectedAndMismatchedIdentity(t *testing.T) {
 	}
 }
 
+func TestCLIInteractiveAbortsWhenTemplateOrConfigChangesDuringPrompting(t *testing.T) {
+	t.Run("template_edited_during_interactive_prune", func(t *testing.T) {
+		dir := t.TempDir()
+		tplPath := filepath.Join(dir, ".env.example")
+		tgtPath := filepath.Join(dir, ".env")
+		if err := os.WriteFile(tplPath, []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tgtPath, []byte("KEEP=synthetic\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "--interactive", "--prune"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.WriteFile(tplPath, []byte("NEW=\nKEEP=\n"), 0o600)
+				},
+				r: strings.NewReader("new-val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "template") || !strings.Contains(errBuf.String(), "rerun envalign") {
+			t.Fatalf("expected template change abort with rerun hint, got code=%d stderr=%q", code, errBuf.String())
+		}
+		got, _ := os.ReadFile(tgtPath)
+		if string(got) != "KEEP=synthetic\n" {
+			t.Fatalf("KEEP value was pruned despite concurrent template update: %q", string(got))
+		}
+	})
+
+	t.Run("template_removed_during_interactive", func(t *testing.T) {
+		dir := t.TempDir()
+		tplPath := filepath.Join(dir, ".env.example")
+		tgtPath := filepath.Join(dir, ".env")
+		if err := os.WriteFile(tplPath, []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tgtPath, []byte("KEEP=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(tplPath)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "template") || !strings.Contains(errBuf.String(), "removed") {
+			t.Fatalf("expected template removal abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		got, _ := os.ReadFile(tgtPath)
+		if string(got) != "KEEP=1\n" {
+			t.Fatalf("target was modified despite template removal: %q", string(got))
+		}
+	})
+
+	t.Run("config_edited_during_interactive", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, ".envalign.json")
+		tplPath := filepath.Join(dir, ".env.example")
+		tgtPath := filepath.Join(dir, ".env")
+		if err := os.WriteFile(tplPath, []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tgtPath, []byte("KEEP=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		initialCfg := `{"prune": true, "targets": [{"template": ".env.example", "target": ".env"}]}`
+		updatedCfg := `{"prune": false, "targets": [{"template": ".env.example", "target": ".env"}]}`
+		if err := os.WriteFile(cfgPath, []byte(initialCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.WriteFile(cfgPath, []byte(updatedCfg), 0o600)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "config") || !strings.Contains(errBuf.String(), "rerun envalign") {
+			t.Fatalf("expected config change abort with rerun hint, got code=%d stderr=%q", code, errBuf.String())
+		}
+		got, _ := os.ReadFile(tgtPath)
+		if string(got) != "KEEP=1\n" {
+			t.Fatalf("target was modified despite concurrent config edit: %q", string(got))
+		}
+	})
+
+	t.Run("symlink_template_retargeted_during_interactive", func(t *testing.T) {
+		dir := t.TempDir()
+		tpl1 := filepath.Join(dir, "tpl1.env")
+		tpl2 := filepath.Join(dir, "tpl2.env")
+		linkTpl := filepath.Join(dir, ".env.example")
+		tgtPath := filepath.Join(dir, ".env")
+		if err := os.WriteFile(tpl1, []byte("NEW=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tpl2, []byte("NEW=\nKEEP=\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(tpl1, linkTpl); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		if err := os.WriteFile(tgtPath, []byte("KEEP=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run([]string{"sync", "--dir", dir, "-i", "--prune"}, IO{
+			Stdin: &hookReader{
+				onRead: func() {
+					_ = os.Remove(linkTpl)
+					_ = os.Symlink(tpl2, linkTpl)
+				},
+				r: strings.NewReader("val\n"),
+			},
+			Stdout: &out,
+			Stderr: &errBuf,
+		})
+		if code != ExitError || !strings.Contains(errBuf.String(), "template") {
+			t.Fatalf("expected symlink template retarget abort, got code=%d stderr=%q", code, errBuf.String())
+		}
+		got, _ := os.ReadFile(tgtPath)
+		if string(got) != "KEEP=1\n" {
+			t.Fatalf("target was modified despite symlink template retargeting: %q", string(got))
+		}
+	})
+}
+
 func TestCLIVersionAndHelp(t *testing.T) {
 	code, out, _ := runCLI([]string{"version"}, "")
 	if code != ExitOK || !strings.HasPrefix(out, "envalign v") {

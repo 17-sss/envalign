@@ -25,6 +25,14 @@ type entrySnapshot struct {
 	fileACL  fileACL
 }
 
+type inputFileSnapshot struct {
+	kind      string
+	path      string
+	canonPath string
+	fileInfo  os.FileInfo
+	raw       string
+}
+
 type targetSnapshot struct {
 	path        string
 	dh          *dirHandle
@@ -32,6 +40,120 @@ type targetSnapshot struct {
 	target      entrySnapshot
 	trackBackup bool
 	backup      entrySnapshot
+	hasTemplate bool
+	template    inputFileSnapshot
+	hasConfig   bool
+	config      inputFileSnapshot
+}
+
+// captureInputSnapshot reads a read-only input file (template or config, which
+// may be a symlink to a regular file) from a single open descriptor and checks
+// that its canonical path, identity, and metadata stayed stable across the read.
+func captureInputSnapshot(kind, path string) (inputFileSnapshot, error) {
+	statInfo, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return inputFileSnapshot{}, fmt.Errorf("%s %s was removed while envalign was running; aborting (rerun envalign): %w", kind, path, err)
+		}
+		return inputFileSnapshot{}, fmt.Errorf("stat %s %s: %w", kind, path, err)
+	}
+	if statInfo.IsDir() {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s is a directory; aborting", kind, path)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s is not a regular file; aborting", kind, path)
+	}
+	canonPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("resolve %s %s: %w", kind, path, err)
+	}
+
+	f, err := openInputReadOnly(path)
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("read %s %s: %w", kind, path, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("stat %s %s: %w", kind, path, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s is not a regular file; aborting", kind, path)
+	}
+	if !os.SameFile(statInfo, finfo) {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign)", kind, path)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("read %s %s: %w", kind, path, err)
+	}
+
+	afterFD, err := f.Stat()
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("stat %s %s after reading: %w", kind, path, err)
+	}
+	if !os.SameFile(finfo, afterFD) || afterFD.Size() != int64(len(data)) || !afterFD.ModTime().Equal(finfo.ModTime()) {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign)", kind, path)
+	}
+
+	curCanon, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign): %w", kind, path, err)
+	}
+	if curCanon != canonPath {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign)", kind, path)
+	}
+	curStat, err := os.Stat(path)
+	if err != nil {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign): %w", kind, path, err)
+	}
+	if !curStat.Mode().IsRegular() || !os.SameFile(finfo, curStat) || curStat.Size() != int64(len(data)) || !curStat.ModTime().Equal(finfo.ModTime()) {
+		return inputFileSnapshot{}, fmt.Errorf("%s %s changed while reading; aborting (rerun envalign)", kind, path)
+	}
+
+	return inputFileSnapshot{
+		kind:      kind,
+		path:      path,
+		canonPath: canonPath,
+		fileInfo:  finfo,
+		raw:       string(data),
+	}, nil
+}
+
+func verifyInputSnapshot(snap inputFileSnapshot) error {
+	cur, err := captureInputSnapshot(snap.kind, snap.path)
+	if err != nil {
+		return err
+	}
+	if cur.canonPath != snap.canonPath || !os.SameFile(snap.fileInfo, cur.fileInfo) || cur.raw != snap.raw {
+		return fmt.Errorf("%s %s changed while envalign was running; aborting (rerun envalign)", snap.kind, snap.path)
+	}
+	return nil
+}
+
+func verifyInputSnapshotFast(snap inputFileSnapshot) error {
+	curInfo, err := os.Stat(snap.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s %s was removed while envalign was running; aborting (rerun envalign)", snap.kind, snap.path)
+		}
+		return fmt.Errorf("stat %s %s before write: %w", snap.kind, snap.path, err)
+	}
+	if !curInfo.Mode().IsRegular() {
+		return fmt.Errorf("%s %s is not a regular file; aborting", snap.kind, snap.path)
+	}
+	curCanon, err := filepath.EvalSymlinks(snap.path)
+	if err != nil {
+		return fmt.Errorf("resolve %s %s before write: %w", snap.kind, snap.path, err)
+	}
+	if curCanon != snap.canonPath || !os.SameFile(snap.fileInfo, curInfo) || curInfo.Size() != snap.fileInfo.Size() || !curInfo.ModTime().Equal(snap.fileInfo.ModTime()) {
+		return fmt.Errorf("%s %s changed while envalign was running; aborting (rerun envalign)", snap.kind, snap.path)
+	}
+	return nil
 }
 
 // openTargetSnapshot anchors the parent directory handle, reads the target's
@@ -255,12 +377,22 @@ func verifyTargetSnapshot(snap targetSnapshot) error {
 	return verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target)
 }
 
-// verifyBeforeBackupWrite checks parent directory, target, and backup
-// snapshots in that order so the backup entry is verified last, closest to
-// backup publication.
+// verifyBeforeBackupWrite checks parent directory, input files (config and
+// template), target, and backup snapshots in that order so the backup entry is
+// verified last, closest to backup publication.
 func verifyBeforeBackupWrite(snap targetSnapshot) error {
 	if err := verifyParentDir(snap); err != nil {
 		return err
+	}
+	if snap.hasConfig {
+		if err := verifyInputSnapshot(snap.config); err != nil {
+			return err
+		}
+	}
+	if snap.hasTemplate {
+		if err := verifyInputSnapshot(snap.template); err != nil {
+			return err
+		}
 	}
 	if err := verifyEntrySnapshot(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target); err != nil {
 		return err
@@ -274,9 +406,9 @@ func verifyBeforeBackupWrite(snap targetSnapshot) error {
 	return nil
 }
 
-// verifyBeforeTargetWrite checks parent directory, published backup, and
-// target snapshots in that order so the target entry is verified last, closest
-// to the final atomic rename/link.
+// verifyBeforeTargetWrite checks parent directory, input files (config and
+// template), published backup, and target snapshots in that order so the target
+// entry is verified last, closest to the final atomic rename/link.
 //
 // Note: snapshot checks detect concurrent edits before publication, while
 // uncoordinated writes racing inside the final filesystem rename window cannot
@@ -284,6 +416,16 @@ func verifyBeforeBackupWrite(snap targetSnapshot) error {
 func verifyBeforeTargetWrite(snap targetSnapshot) error {
 	if err := verifyParentDir(snap); err != nil {
 		return err
+	}
+	if snap.hasConfig {
+		if err := verifyInputSnapshot(snap.config); err != nil {
+			return err
+		}
+	}
+	if snap.hasTemplate {
+		if err := verifyInputSnapshot(snap.template); err != nil {
+			return err
+		}
 	}
 	if snap.trackBackup {
 		backupPath := snap.path + ".bak"
@@ -415,6 +557,16 @@ func verifyBeforeBackupWriteFast(snap targetSnapshot) error {
 	if err := verifyParentDir(snap); err != nil {
 		return err
 	}
+	if snap.hasConfig {
+		if err := verifyInputSnapshotFast(snap.config); err != nil {
+			return err
+		}
+	}
+	if snap.hasTemplate {
+		if err := verifyInputSnapshotFast(snap.template); err != nil {
+			return err
+		}
+	}
 	if err := verifyEntryMetadata(snap.dh, filepath.Base(snap.path), "target", snap.path, snap.target); err != nil {
 		return err
 	}
@@ -430,6 +582,16 @@ func verifyBeforeBackupWriteFast(snap targetSnapshot) error {
 func verifyBeforeTargetWriteFast(snap targetSnapshot) error {
 	if err := verifyParentDir(snap); err != nil {
 		return err
+	}
+	if snap.hasConfig {
+		if err := verifyInputSnapshotFast(snap.config); err != nil {
+			return err
+		}
+	}
+	if snap.hasTemplate {
+		if err := verifyInputSnapshotFast(snap.template); err != nil {
+			return err
+		}
 	}
 	if snap.trackBackup {
 		backupPath := snap.path + ".bak"

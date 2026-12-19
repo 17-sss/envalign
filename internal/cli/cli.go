@@ -97,7 +97,7 @@ func Run(args []string, streams IO) int {
 }
 
 func runSyncOrCheck(opts cliOptions, streams IO) int {
-	jobs, configPath, err := buildTargetJobs(opts)
+	jobs, configPath, configRaw, err := buildTargetJobs(opts)
 	if err != nil {
 		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
@@ -118,13 +118,40 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		}
 	}()
 	needSnapshots := opts.command == "sync" && !opts.dryRun
-	for _, job := range jobs {
-		templateBytes, err := os.ReadFile(job.paths.Template)
+	var configSnap inputFileSnapshot
+	hasConfigSnap := false
+	if needSnapshots && configPath != "" {
+		configSnap, err = captureInputSnapshot("config", configPath)
 		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envalign: read template %s: %v\n", job.paths.Template, err)
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
-		templateDoc, err := dotenv.Parse(string(templateBytes))
+		if configSnap.raw != configRaw {
+			fmt.Fprintf(streams.Stderr, "envalign: config %s changed while envalign was running; aborting (rerun envalign)\n", configPath)
+			return ExitError
+		}
+		hasConfigSnap = true
+	}
+
+	for _, job := range jobs {
+		var templateRaw string
+		var templateSnap inputFileSnapshot
+		if needSnapshots {
+			templateSnap, err = captureInputSnapshot("template", job.paths.Template)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			templateRaw = templateSnap.raw
+		} else {
+			templateBytes, err := os.ReadFile(job.paths.Template)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: read template %s: %v\n", job.paths.Template, err)
+				return ExitError
+			}
+			templateRaw = string(templateBytes)
+		}
+		templateDoc, err := dotenv.Parse(templateRaw)
 		if err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: parse template %s: %v\n", job.paths.Template, err)
 			return ExitError
@@ -157,6 +184,12 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			if err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
+			}
+			snapshot.hasTemplate = true
+			snapshot.template = templateSnap
+			if hasConfigSnap {
+				snapshot.hasConfig = true
+				snapshot.config = configSnap
 			}
 			targetRaw = snapshot.target.raw
 		} else if job.paths.TargetExists {
@@ -282,8 +315,21 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		return ExitOK
 	}
 
-	// Verify all target and backup snapshots are still intact before writing any file.
+	// Verify config, all templates, and all changed target/backup snapshots are
+	// still intact before writing any file.
+	if hasConfigSnap {
+		if err := verifyInputSnapshot(configSnap); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+	}
 	for _, p := range prepared {
+		if p.snapshot.hasTemplate {
+			if err := verifyInputSnapshot(p.snapshot.template); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+		}
 		if !p.res.Changed {
 			continue
 		}
@@ -368,24 +414,24 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	return ExitOK
 }
 
-func buildTargetJobs(opts cliOptions) ([]targetJob, string, error) {
+func buildTargetJobs(opts cliOptions) ([]targetJob, string, string, error) {
 	if opts.configPath != "" {
 		resolvedConfig, err := cfgpkg.ResolvePath(opts.dir, opts.configPath)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
-		jobs, err := loadConfigJobs(resolvedConfig, opts)
-		return jobs, resolvedConfig, err
+		jobs, raw, err := loadConfigJobs(resolvedConfig, opts)
+		return jobs, resolvedConfig, raw, err
 	}
 
 	if opts.template == "" && opts.target == "" {
 		discovered, found, err := cfgpkg.Discover(opts.dir)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if found {
-			jobs, err := loadConfigJobs(discovered, opts)
-			return jobs, discovered, err
+			jobs, raw, err := loadConfigJobs(discovered, opts)
+			return jobs, discovered, raw, err
 		}
 	}
 
@@ -395,7 +441,7 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, string, error) {
 		Target:   opts.target,
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	return []targetJob{
@@ -406,13 +452,13 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, string, error) {
 			prune:         opts.prune,
 			backup:        opts.backup,
 		},
-	}, "", nil
+	}, "", "", nil
 }
 
-func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, error) {
+func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, string, error) {
 	loaded, err := cfgpkg.Load(configPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	jobs := make([]targetJob, 0, len(loaded.Targets))
 	for _, t := range loaded.Targets {
@@ -425,7 +471,7 @@ func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, error) {
 			backup:        opts.backup || t.Backup,
 		})
 	}
-	return jobs, nil
+	return jobs, loaded.Raw, nil
 }
 
 func validateJobPaths(jobs []targetJob, configPath string, isCheck bool) error {

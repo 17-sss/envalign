@@ -21,3 +21,7 @@ func sameFileOwner(os.FileInfo, os.FileInfo) bool {
 func preserveTempOwnership(*os.File, fileOwner, string) error {
 	return nil
 }
+
+func openInputReadOnly(path string) (*os.File, error) {
+	return os.Open(path)
+}

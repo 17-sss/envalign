@@ -75,6 +75,7 @@ type ResolvedTarget struct {
 // Loaded holds the resolved targets parsed from a configuration file.
 type Loaded struct {
 	Path    string
+	Raw     string
 	Targets []ResolvedTarget
 }
 
@@ -236,6 +237,7 @@ func Load(configPath string) (*Loaded, error) {
 
 	return &Loaded{
 		Path:    configPath,
+		Raw:     string(data),
 		Targets: resolved,
 	}, nil
 }
