@@ -142,6 +142,17 @@ func (d *Document) DuplicateKeys() []Diagnostic {
 	return dups
 }
 
+// NormalizeValueForAssignOp returns the serialized rawValue and QuoteStyle that
+// RenderAssignment emits for assignOp, quoting leading '#' unquoted values when
+// assignOp ends with horizontal whitespace.
+func NormalizeValueForAssignOp(assignOp, rawValue string, quote QuoteStyle) (string, QuoteStyle) {
+	if rawValue != "" && quote == QuoteNone && strings.HasPrefix(rawValue, "#") &&
+		(strings.HasSuffix(assignOp, " ") || strings.HasSuffix(assignOp, "\t")) {
+		return quoteDouble(rawValue), QuoteDouble
+	}
+	return rawValue, quote
+}
+
 // RenderAssignment builds a valid serialized assignment line/block from structured parts.
 func RenderAssignment(indent, exportPrefix, key, assignOp, rawValue string, quote QuoteStyle, inlineComment string) string {
 	if assignOp == "" {
@@ -154,12 +165,8 @@ func RenderAssignment(indent, exportPrefix, key, assignOp, rawValue string, quot
 		if assignOp == "" {
 			assignOp = "="
 		}
-	} else if quote == QuoteNone && strings.HasPrefix(rawValue, "#") &&
-		(strings.HasSuffix(assignOp, " ") || strings.HasSuffix(assignOp, "\t")) {
-		// A leading '#' after whitespace following '=' would be re-parsed as an
-		// empty value plus inline comment, so quote it safely.
-		rawValue = quoteDouble(rawValue)
-		quote = QuoteDouble
+	} else {
+		rawValue, quote = NormalizeValueForAssignOp(assignOp, rawValue, quote)
 	}
 	var b strings.Builder
 	b.WriteString(indent)

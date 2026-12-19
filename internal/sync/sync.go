@@ -156,13 +156,14 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 				if inlineComment == "" {
 					inlineComment = entry.InlineComment
 				}
+				rawVal, quote := dotenv.NormalizeValueForAssignOp(effective.AssignOp, existing.RawValue, existing.Quote)
 				rendered := dotenv.RenderAssignment(
 					entry.Indent,
 					exportPrefix,
 					entry.Key,
 					entry.AssignOp,
-					existing.RawValue,
-					existing.Quote,
+					rawVal,
+					quote,
 					inlineComment,
 				)
 				outEntry := dotenv.Entry{
@@ -173,9 +174,9 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					ExportPrefix:  exportPrefix,
 					Key:           entry.Key,
 					AssignOp:      entry.AssignOp,
-					RawValue:      existing.RawValue,
+					RawValue:      rawVal,
 					Value:         existing.Value,
-					Quote:         existing.Quote,
+					Quote:         quote,
 					InlineComment: inlineComment,
 				}
 				out.Entries = append(out.Entries, outEntry)
@@ -229,13 +230,14 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 				out.Entries = append(out.Entries, outEntry)
 				maskedAfter = appendDisplayLines(maskedAfter, maskAssignment(outEntry, OverrideValueMask, templateInlineComments))
 			} else {
+				rawVal, quote := dotenv.NormalizeValueForAssignOp(effective.AssignOp, effective.RawValue, effective.Quote)
 				rendered := dotenv.RenderAssignment(
 					entry.Indent,
 					exportPrefix,
 					entry.Key,
 					entry.AssignOp,
-					effective.RawValue,
-					effective.Quote,
+					rawVal,
+					quote,
 					inlineComment,
 				)
 				outEntry := dotenv.Entry{
@@ -246,9 +248,9 @@ func Sync(template, target *dotenv.Document, opts Options) *Result {
 					ExportPrefix:  exportPrefix,
 					Key:           entry.Key,
 					AssignOp:      entry.AssignOp,
-					RawValue:      effective.RawValue,
+					RawValue:      rawVal,
 					Value:         effective.Value,
-					Quote:         effective.Quote,
+					Quote:         quote,
 					InlineComment: inlineComment,
 				}
 				out.Entries = append(out.Entries, outEntry)

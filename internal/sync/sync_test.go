@@ -373,6 +373,19 @@ func TestSyncDuplicateActiveTemplateKeyRemainsIdempotent(t *testing.T) {
 	if secondExisting.Changed || secondExisting.Output != firstExisting.Output {
 		t.Fatalf("duplicate active template key with existing target not idempotent:\n--- first ---\n%q\n--- second ---\n%q", firstExisting.Output, secondExisting.Output)
 	}
+
+	// Duplicate active template keys with differing AssignOp spacing and a '#' value.
+	for _, tpl := range []string{"A=one\nA= two\n", "A= one\nA=two\n"} {
+		tplDoc := mustParse(t, tpl)
+		run1 := Sync(tplDoc, mustParse(t, "A=#local\n"), Options{})
+		run2 := Sync(tplDoc, mustParse(t, run1.Output), Options{})
+		if run2.Changed || run2.Output != run1.Output {
+			t.Fatalf("duplicate template %q with #local not idempotent:\n--- first ---\n%q\n--- second ---\n%q", tpl, run1.Output, run2.Output)
+		}
+		if got := mustParse(t, run1.Output).ActiveAssignments()["A"].Value; got != "#local" {
+			t.Fatalf("duplicate template %q corrupted #local value: got %q", tpl, got)
+		}
+	}
 }
 
 func TestSyncTemplateWithTrailingWhitespaceIsIdempotentOnFirstRun(t *testing.T) {
