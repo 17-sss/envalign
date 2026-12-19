@@ -252,3 +252,28 @@ func TestResolvePathFollowsSymlinkBeforeParentTraversal(t *testing.T) {
 		t.Fatalf("expected non-directory traversal error, got: %v", err)
 	}
 }
+
+func TestResolveRejectsDirectoryQualifiedFilePaths(t *testing.T) {
+	dir := t.TempDir()
+	touch(t, dir, ".env.example")
+	touch(t, dir, "review-example")
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{
+		"review-example/",
+		"review-example/.",
+		"sub/../review-example/",
+		"sub/../review-example/.",
+		".",
+		"..",
+	} {
+		if _, err := Resolve(Options{Dir: dir, Template: ".env.example", Target: bad}); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("target %q: expected directory-qualified rejection, got %v", bad, err)
+		}
+		if _, err := Resolve(Options{Dir: dir, Template: bad, Target: ".env"}); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("template %q: expected directory-qualified rejection, got %v", bad, err)
+		}
+	}
+}

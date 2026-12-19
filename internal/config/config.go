@@ -115,11 +115,17 @@ func Discover(dir string) (string, bool, error) {
 // ResolvePath resolves an explicit config path against dir without collapsing
 // ".." segments across symlinks.
 func ResolvePath(dir, explicit string) (string, error) {
+	if err := resolve.ValidateFilePath(explicit); err != nil {
+		return "", fmt.Errorf("config path %w", err)
+	}
 	return resolve.ResolvePath(dir, explicit)
 }
 
 // Load reads, validates, and resolves all targets declared in configPath.
 func Load(configPath string) (*Loaded, error) {
+	if err := resolve.ValidateFilePath(configPath); err != nil {
+		return nil, fmt.Errorf("config path %w", err)
+	}
 	resolvedConfigPath, err := resolve.ResolvePath("", configPath)
 	if err != nil {
 		return nil, err

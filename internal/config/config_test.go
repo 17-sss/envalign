@@ -222,3 +222,18 @@ func TestDiscoverAndLoadRejectDanglingConfigSymlink(t *testing.T) {
 		t.Fatalf("expected dangling symlink error from Load, got err=%v", err)
 	}
 }
+
+func TestConfigRejectsDirectoryQualifiedFilePaths(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, ".envalign.json")
+	writeFile(t, cfgFile, `{"targets": [{"dir": "."}]}`)
+
+	for _, bad := range []string{cfgFile + "/", cfgFile + "/.", dir + "/."} {
+		if _, err := ResolvePath(dir, bad); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("ResolvePath(%q): expected directory-qualified rejection, got %v", bad, err)
+		}
+		if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("Load(%q): expected directory-qualified rejection, got %v", bad, err)
+		}
+	}
+}

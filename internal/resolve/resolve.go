@@ -188,6 +188,9 @@ func itemLabel(index int, label string) string {
 
 func resolveTemplate(dir, explicit string) (string, error) {
 	if explicit != "" {
+		if err := ValidateFilePath(explicit); err != nil {
+			return "", fmt.Errorf("template path %w", err)
+		}
 		p, err := ResolvePath(dir, explicit)
 		if err != nil {
 			return "", err
@@ -257,6 +260,9 @@ func resolveTemplate(dir, explicit string) (string, error) {
 
 func resolveTarget(dir, explicit string) (string, bool, error) {
 	if explicit != "" {
+		if err := ValidateFilePath(explicit); err != nil {
+			return "", false, fmt.Errorf("target path %w", err)
+		}
 		p, err := ResolvePath(dir, explicit)
 		if err != nil {
 			return "", false, err
@@ -362,6 +368,23 @@ func ensureParentDirExists(targetPath string) error {
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("target parent path is not a directory: %s (for target %s)", parent, targetPath)
+	}
+	return nil
+}
+
+// ValidateFilePath rejects directory-qualified file paths (trailing slash/backslash
+// or terminal "." / ".." component) before path cleaning can turn them into regular filenames.
+func ValidateFilePath(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, string(os.PathSeparator)) {
+		return fmt.Errorf("%q refers to a directory, not a file", raw)
+	}
+	lastSep := strings.LastIndexAny(raw, "/"+string(os.PathSeparator))
+	lastSeg := raw[lastSep+1:]
+	if lastSeg == "." || lastSeg == ".." {
+		return fmt.Errorf("%q refers to a directory, not a file", raw)
 	}
 	return nil
 }
