@@ -206,7 +206,13 @@ func resolveTemplate(dir, explicit string) (string, error) {
 	for _, name := range TemplateCandidates {
 		p := filepath.Join(dir, name)
 		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", fmt.Errorf("stat template candidate %s: %w", p, err)
+		}
+		if info.IsDir() {
 			continue
 		}
 		found = append(found, templateCandidate{
@@ -274,7 +280,10 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 		p := filepath.Join(dir, name)
 		info, err := os.Lstat(p)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", false, fmt.Errorf("stat target candidate %s: %w", p, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			found = append(found, targetCandidate{path: p, isSymlink: true})
@@ -292,6 +301,19 @@ func resolveTarget(dir, explicit string) (string, bool, error) {
 	switch len(found) {
 	case 0:
 		p := filepath.Join(dir, ".env")
+		if info, err := os.Lstat(p); err == nil {
+			if info.IsDir() {
+				return "", false, fmt.Errorf("target path is a directory: %s", p)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", false, fmt.Errorf("target path %s is a symlink; refusing to overwrite symlinks (pass the resolved file path directly)", p)
+			}
+			if !info.Mode().IsRegular() {
+				return "", false, fmt.Errorf("target path is not a regular file: %s", p)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false, fmt.Errorf("stat target %s: %w", p, err)
+		}
 		if err := ensureParentDirExists(p); err != nil {
 			return "", false, err
 		}

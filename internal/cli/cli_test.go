@@ -697,7 +697,7 @@ func TestWriteNewFileAtomicRefusesPreexistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := writeNewFileAtomic(path, "OVERWRITTEN=2\n", 0o600)
+	err := writeNewFileAtomic(path, "OVERWRITTEN=2\n", 0o600, nil)
 	if err == nil || !strings.Contains(err.Error(), "was created while envalign was running") {
 		t.Fatalf("expected atomic creation conflict error, got: %v", err)
 	}
@@ -713,13 +713,17 @@ func TestWriteFileAtomicInvokesBeforeReplaceHookBeforeRename(t *testing.T) {
 	if err := os.WriteFile(path, []byte("ORIGINAL=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	snap, err := captureTargetSnapshot(path, true, "ORIGINAL=1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	err := writeFileAtomic(path, "UPDATED=2\n", 0o600, func() error {
+	err = writeFileAtomic(path, "UPDATED=2\n", 0o600, func() error {
 		// Simulate a concurrent edit happening after backup/temp-sync and right before rename.
 		if wErr := os.WriteFile(path, []byte("CONCURRENT=3\n"), 0o600); wErr != nil {
 			t.Fatal(wErr)
 		}
-		return verifyTargetSnapshot(path, true, "ORIGINAL=1\n")
+		return verifyTargetSnapshot(snap)
 	})
 	if err == nil || !strings.Contains(err.Error(), "changed while envalign was running") {
 		t.Fatalf("expected pre-rename snapshot abort, got: %v", err)
@@ -790,6 +794,65 @@ func TestCLIRefusesBareCRAndDuplicateTemplateKeysAndMissingParentDir(t *testing.
 	afterFirst, _ := os.ReadFile(firstTarget)
 	if string(afterFirst) != "A=keep\n" {
 		t.Fatalf("first target was modified despite second target missing parent dir: %q", string(afterFirst))
+	}
+}
+
+func TestCLIDotEnvDirectoryConsistentExitErrorAcrossAllModes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env.example"), []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, ".env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"check", "--dir", dir},
+		{"--dir", dir, "--dry-run"},
+		{"sync", "--dir", dir},
+	} {
+		code, _, errOut := runCLI(args, "")
+		if code != ExitError || !strings.Contains(errOut, "is a directory") {
+			t.Fatalf("args %v: expected directory error (exit 2), got code=%d stderr=%q", args, code, errOut)
+		}
+	}
+}
+
+func TestCLIInteractiveAbortsWhenTargetParentDirectoryIsReplaced(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	otherDir := filepath.Join(root, "other")
+	movedDir := filepath.Join(root, "app-moved")
+	if err := os.Mkdir(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tplPath := filepath.Join(root, ".env.example")
+	if err := os.WriteFile(tplPath, []byte("SECRET=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgtPath := filepath.Join(appDir, ".env")
+
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"sync", "-i", tplPath, tgtPath}, IO{
+		Stdin: &hookReader{
+			onRead: func() {
+				if err := os.Rename(appDir, movedDir); err == nil {
+					_ = os.Symlink(otherDir, appDir)
+				}
+			},
+			r: strings.NewReader("super-secret\n"),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if code != ExitError || !strings.Contains(errBuf.String(), "parent directory") {
+		t.Fatalf("expected parent directory replacement abort, got code=%d stderr=%q", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, ".env")); !os.IsNotExist(err) {
+		t.Fatal("secret was written into redirected parent directory")
 	}
 }
 

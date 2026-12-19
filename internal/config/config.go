@@ -18,12 +18,12 @@ const DefaultFileName = ".envalign.json"
 
 // File represents the on-disk JSON schema for .envalign.json.
 type File struct {
-	Schema        string   `json:"$schema,omitempty"`
-	Strict        *bool    `json:"strict,omitempty"`
-	DisallowEmpty *bool    `json:"disallowEmpty,omitempty"`
-	Prune         *bool    `json:"prune,omitempty"`
-	Backup        *bool    `json:"backup,omitempty"`
-	Targets       []Target `json:"targets"`
+	Schema        string    `json:"$schema,omitempty"`
+	Strict        *bool     `json:"strict,omitempty"`
+	DisallowEmpty *bool     `json:"disallowEmpty,omitempty"`
+	Prune         *bool     `json:"prune,omitempty"`
+	Backup        *bool     `json:"backup,omitempty"`
+	Targets       []*Target `json:"targets"`
 }
 
 // OptionalPath distinguishes an omitted JSON path field from an explicitly empty or null one.
@@ -149,6 +149,9 @@ func Load(configPath string) (*Loaded, error) {
 	pathItems := make([]resolve.PathItem, 0, len(raw.Targets))
 
 	for i, entry := range raw.Targets {
+		if entry == nil {
+			return nil, fmt.Errorf("config %s: target #%d must be an object, not null", configPath, i+1)
+		}
 		name := strings.TrimSpace(entry.Name)
 		label := formatEntryLabel(i, name)
 		if name != "" {

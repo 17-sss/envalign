@@ -9,6 +9,36 @@ import (
 
 const backupFileMode os.FileMode = 0o600
 
+type targetSnapshot struct {
+	path        string
+	existed     bool
+	raw         string
+	parentInfo  os.FileInfo
+	parentCanon string
+}
+
+func captureTargetSnapshot(path string, existed bool, raw string) (targetSnapshot, error) {
+	parent := filepath.Dir(path)
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		return targetSnapshot{}, fmt.Errorf("stat target parent directory %s: %w", parent, err)
+	}
+	if !parentInfo.IsDir() {
+		return targetSnapshot{}, fmt.Errorf("target parent path is not a directory: %s", parent)
+	}
+	parentCanon, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return targetSnapshot{}, fmt.Errorf("resolve target parent directory %s: %w", parent, err)
+	}
+	return targetSnapshot{
+		path:        path,
+		existed:     existed,
+		raw:         raw,
+		parentInfo:  parentInfo,
+		parentCanon: parentCanon,
+	}, nil
+}
+
 func ensureWritableRegularOrAbsent(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -29,48 +59,61 @@ func ensureWritableRegularOrAbsent(path string) error {
 	return nil
 }
 
-func verifyTargetSnapshot(path string, existed bool, expectedRaw string) error {
-	info, err := os.Lstat(path)
+func verifyTargetSnapshot(snap targetSnapshot) error {
+	parent := filepath.Dir(snap.path)
+	curParentInfo, err := os.Stat(parent)
+	if err != nil {
+		return fmt.Errorf("target parent directory %s is no longer accessible: %w", parent, err)
+	}
+	if !curParentInfo.IsDir() {
+		return fmt.Errorf("target parent path %s is not a directory", parent)
+	}
+	if snap.parentInfo != nil && !os.SameFile(snap.parentInfo, curParentInfo) {
+		return fmt.Errorf("target parent directory %s changed while envalign was running; aborting", parent)
+	}
+	if snap.parentCanon != "" {
+		curCanon, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return fmt.Errorf("resolve target parent directory %s: %w", parent, err)
+		}
+		if curCanon != snap.parentCanon {
+			return fmt.Errorf("target parent directory %s changed while envalign was running; aborting", parent)
+		}
+	}
+
+	info, err := os.Lstat(snap.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if existed {
-				return fmt.Errorf("target %s was removed while envalign was running; aborting", path)
-			}
-			parent := filepath.Dir(path)
-			parentInfo, pErr := os.Stat(parent)
-			if pErr != nil {
-				return fmt.Errorf("target parent directory %s is no longer accessible: %w", parent, pErr)
-			}
-			if !parentInfo.IsDir() {
-				return fmt.Errorf("target parent path %s is not a directory", parent)
+			if snap.existed {
+				return fmt.Errorf("target %s was removed while envalign was running; aborting", snap.path)
 			}
 			return nil
 		}
-		return fmt.Errorf("stat target %s before write: %w", path, err)
+		return fmt.Errorf("stat target %s before write: %w", snap.path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("target %s became a symlink while envalign was running; aborting", path)
+		return fmt.Errorf("target %s became a symlink while envalign was running; aborting", snap.path)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("target %s is a directory; aborting", path)
+		return fmt.Errorf("target %s is a directory; aborting", snap.path)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("target %s is not a regular file; aborting", path)
+		return fmt.Errorf("target %s is not a regular file; aborting", snap.path)
 	}
-	if !existed {
-		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
+	if !snap.existed {
+		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", snap.path)
 	}
-	currentBytes, err := os.ReadFile(path)
+	currentBytes, err := os.ReadFile(snap.path)
 	if err != nil {
-		return fmt.Errorf("re-read target %s before write: %w", path, err)
+		return fmt.Errorf("re-read target %s before write: %w", snap.path, err)
 	}
-	if string(currentBytes) != expectedRaw {
-		return fmt.Errorf("target %s changed while envalign was running; aborting to avoid overwriting concurrent changes", path)
+	if string(currentBytes) != snap.raw {
+		return fmt.Errorf("target %s changed while envalign was running; aborting to avoid overwriting concurrent changes", snap.path)
 	}
 	return nil
 }
 
-func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
+func writeNewFileAtomic(path string, content string, mode os.FileMode, beforePublish func() error) error {
 	if err := ensureWritableRegularOrAbsent(path); err != nil {
 		return err
 	}
@@ -83,6 +126,12 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
 		_ = os.Remove(tmpName)
 	}()
 
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			return err
+		}
+	}
+
 	// os.Link atomically publishes the complete synced temp file without
 	// overwriting if another process created path concurrently.
 	if err := os.Link(tmpName, path); err == nil {
@@ -91,9 +140,10 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
 		return fmt.Errorf("target %s was created while envalign was running; aborting to avoid overwriting concurrent changes", path)
 	}
 
-	// Fallback for filesystems that do not support hard links: use O_CREATE|O_EXCL
-	// with restrictive 0600 permissions while writing, and verify file identity
-	// before removing on error so a concurrent replacement is never deleted.
+	// Fallback for filesystems that do not support hard links: create exclusively
+	// with O_CREATE|O_EXCL at 0600 (non-atomic write). On write/sync failure,
+	// truncate only our open FD to avoid leaking partial secrets without issuing
+	// a pathname-based remove that could race with a concurrent replacement.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -101,34 +151,28 @@ func writeNewFileAtomic(path string, content string, mode os.FileMode) error {
 		}
 		return fmt.Errorf("create %s: %w", path, err)
 	}
-	createdInfo, statErr := f.Stat()
-	cleanup := true
+	failed := true
 	defer func() {
-		if !cleanup || statErr != nil {
-			return
-		}
-		if curInfo, curErr := os.Lstat(path); curErr == nil && os.SameFile(createdInfo, curInfo) {
-			_ = os.Remove(path)
+		if failed {
+			_ = f.Truncate(0)
+			_ = f.Close()
 		}
 	}()
 	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("sync %s: %w", path, err)
 	}
 	if mode != 0o600 {
 		if err := f.Chmod(mode); err != nil {
-			_ = f.Close()
 			return fmt.Errorf("chmod %s: %w", path, err)
 		}
 	}
+	failed = false
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close %s: %w", path, err)
 	}
-	cleanup = false
 	return nil
 }
 

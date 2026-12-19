@@ -160,6 +160,16 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 			content: `{"targets": [{"dir": null}]}`,
 			wantErr: "not null",
 		},
+		{
+			name:    "null single target entry",
+			content: `{"prune": true, "targets": [null]}`,
+			wantErr: "must be an object, not null",
+		},
+		{
+			name:    "null entry in multi target array",
+			content: `{"targets": [{"dir": "a"}, null]}`,
+			wantErr: "must be an object, not null",
+		},
 	}
 
 	writeFile(t, filepath.Join(root, "app.env.bak"), "X=1\n")

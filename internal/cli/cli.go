@@ -59,6 +59,7 @@ type preparedJob struct {
 	templateDoc *dotenv.Document
 	targetDoc   *dotenv.Document
 	targetRaw   string
+	snapshot    targetSnapshot
 	res         *envsync.Result
 }
 
@@ -167,6 +168,12 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			}
 		}
 
+		snapshot, err := captureTargetSnapshot(job.paths.Target, job.paths.TargetExists, targetRaw)
+		if err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+
 		prune := job.prune && opts.command != "check"
 		res := envsync.Sync(templateDoc, targetDoc, envsync.Options{
 			Prune: prune,
@@ -177,6 +184,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			templateDoc: templateDoc,
 			targetDoc:   targetDoc,
 			targetRaw:   targetRaw,
+			snapshot:    snapshot,
 			res:         res,
 		})
 	}
@@ -266,7 +274,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		if !p.res.Changed {
 			continue
 		}
-		if err := verifyTargetSnapshot(p.job.paths.Target, p.job.paths.TargetExists, p.targetRaw); err != nil {
+		if err := verifyTargetSnapshot(p.snapshot); err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
@@ -285,7 +293,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			continue
 		}
 
-		if err := verifyTargetSnapshot(p.job.paths.Target, p.job.paths.TargetExists, p.targetRaw); err != nil {
+		if err := verifyTargetSnapshot(p.snapshot); err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
@@ -301,13 +309,15 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		}
 
 		if !p.job.paths.TargetExists {
-			if err := writeNewFileAtomic(p.job.paths.Target, p.res.Output, mode); err != nil {
+			if err := writeNewFileAtomic(p.job.paths.Target, p.res.Output, mode, func() error {
+				return verifyTargetSnapshot(p.snapshot)
+			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 		} else {
 			if err := writeFileAtomic(p.job.paths.Target, p.res.Output, mode, func() error {
-				return verifyTargetSnapshot(p.job.paths.Target, true, p.targetRaw)
+				return verifyTargetSnapshot(p.snapshot)
 			}); err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError

@@ -198,3 +198,15 @@ func TestResolveRejectsMissingTargetParentDirectory(t *testing.T) {
 		t.Fatalf("expected missing parent directory error, got: %v", err)
 	}
 }
+
+func TestResolveAutoDetectRejectsDotEnvDirectory(t *testing.T) {
+	dir := t.TempDir()
+	touch(t, dir, ".env.example")
+	if err := os.Mkdir(filepath.Join(dir, ".env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Resolve(Options{Dir: dir}); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("expected directory target error, got: %v", err)
+	}
+}
