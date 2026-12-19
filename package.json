@@ -1,6 +1,6 @@
 {
   "name": "envalign-cli",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Synchronize and check gitignored local .env files from a template without losing values, multiline entries, or comments.",
   "type": "module",
   "bin": {
