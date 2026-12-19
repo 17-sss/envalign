@@ -32,7 +32,7 @@ Envalign은 템플릿 환경 파일(예: `.env.example`, `.env.sample`, `.env.te
 ## 도구와 검증
 
 - `README.md`와 실제 명령·스크립트를 확인한다. 코드 변경은 관련 테스트·vet·lint·build를 검증한다.
-- 릴리스 자동화와 workflow 변경은 `node --test tests/release.test.mjs`를 실행한다.
+- 릴리스·npm 패키징 자동화와 workflow 변경은 `node --test tests/*.test.mjs`와 `node scripts/pack-check.mjs`를 실행한다.
 - 단순히 기대값을 구현에 맞춰 바꾸지 않는다. 계약과 실패 원인으로 판단한다.
 - 승인된 구현 묶음의 완료 조건과 필수 검증을 먼저 확인한다. 변경과 관련된 검사부터 실행하고, 최종 후보에서 필수 검사를 완료한다.
 - 문서만 변경한 경우에는 diff·경로·링크·명령·규칙 일관성을 확인한다. 실행 계약을 바꾸지 않았다면 불필요한 빌드를 반복하지 않는다. 커밋 hook은 우회하지 않는다.
@@ -59,6 +59,6 @@ Envalign은 템플릿 환경 파일(예: `.env.example`, `.env.sample`, `.env.te
 ## 릴리스 관리
 
 - PR을 게시하기 전에 [릴리스 관리](docs/release-management.md)를 읽고 제품 영향에 따라 `release:major|minor|patch` 중 하나 또는 `release:none`을 지정한다. 라벨은 정확히 하나만 사용한다.
-- 제품 버전의 단일 기준은 루트 `VERSION` 파일이다. PR에서 `VERSION`을 수동 변경하지 않으며, `main` 병합 자동화가 버전 커밋·`vX.Y.Z` 태그·GitHub Release를 소유한다.
+- 제품 버전의 단일 기준은 루트 `VERSION` 파일이며, 루트 `package.json`의 `version`도 함께 유지한다. PR에서 `VERSION`이나 `package.json`의 `version`을 수동 변경하지 않으며, `main` 병합 자동화가 버전 커밋·`vX.Y.Z` 태그·GitHub Release·바이너리 아카이브 업로드를 소유한다.
 - 외부 배포(npm·Homebrew 등)와 PR merge는 별도 승인이 필요하다.
-- 버저닝 스크립트·workflow 변경은 `node --test tests/release.test.mjs`와 관련 검사를 실행한다.
+- 버저닝·패키징 스크립트와 workflow 변경은 `node --test tests/*.test.mjs`, `node scripts/pack-check.mjs` 및 관련 검사를 실행한다.

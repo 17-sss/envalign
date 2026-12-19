@@ -8,9 +8,32 @@ Envalign is a Go CLI that synchronizes and checks gitignored local env files (su
 - **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
 - **No secret echo**: Summary, `--dry-run`, and `check` output print key names and counts only—never existing local secret values.
 
+## Installation
+
+Choose the option that fits your environment (once published publicly, npm and `go install` require no local build):
+
+- **npm / npx** (Node.js 18+; downloads the prebuilt binary for macOS/Linux/Windows `amd64`/`arm64` from GitHub Releases and verifies `SHA256SUMS`):
+
+  ```sh
+  npx envalign --dry-run
+  npm install -g envalign
+  ```
+
+- **Go** (Go 1.23+):
+
+  ```sh
+  go install github.com/17-sss/envalign/cmd/envalign@latest
+  ```
+
+- **From source** (works directly in a local checkout):
+
+  ```sh
+  go build -o ./bin/envalign ./cmd/envalign
+  ```
+
 ## Sync your first env file
 
-Go 1.23 or later is required. From the repository root, build the binary and run a disposable example.
+From the repository root, build the binary (or substitute `envalign` if installed globally) and run a disposable example.
 
 ```sh
 go build -o ./bin/envalign ./cmd/envalign
@@ -86,7 +109,8 @@ post-merge:
 ```sh
 go vet ./...
 go test -race ./...
-node --test tests/release.test.mjs
+node --test tests/*.test.mjs
+node scripts/pack-check.mjs
 ```
 
 [Documentation](docs/README.md) | [Release management (Korean)](docs/release-management.md) | [Agent guide (Korean)](AGENTS.md) | [License](LICENSE)

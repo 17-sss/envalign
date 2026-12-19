@@ -8,9 +8,32 @@ Envalign 是一个 Go CLI 工具：当 `.env.example` 等模板文件更新时�
 - **无损解析**: 保留值中的 `=`、双引号/单引号/反引号多行值（如 PEM 密钥）、行内注释、模板中注释掉的可选键（`# REDIS_URL=...`）对应的本地启用值（原位保留），以及 CRLF/BOM。
 - **不回显密钥**: 摘要、`--dry-run` 和 `check` 输出仅显示键名与数量，不输出已有本地值。
 
+## 安装
+
+根据使用环境选择合适的方式（公开发布后可直接通过 npm 或 `go install` 安装，无需本地编译）：
+
+- **npm / npx**（Node.js 18+，从 GitHub Releases 下载 macOS/Linux/Windows `amd64`/`arm64` 预编译二进制并校验 `SHA256SUMS`）：
+
+  ```sh
+  npx envalign --dry-run
+  npm install -g envalign
+  ```
+
+- **Go**（Go 1.23+）：
+
+  ```sh
+  go install github.com/17-sss/envalign/cmd/envalign@latest
+  ```
+
+- **从源码构建**（在本地仓库目录即可直接运行）：
+
+  ```sh
+  go build -o ./bin/envalign ./cmd/envalign
+  ```
+
 ## 运行第一次同步
 
-需要 Go 1.23 或更高版本。在仓库根目录构建二进制文件，并在临时目录中运行示例。
+在仓库根目录构建二进制文件（若已全局安装可直接运行 `envalign`），并在临时目录中运行示例。
 
 ```sh
 go build -o ./bin/envalign ./cmd/envalign
@@ -86,7 +109,8 @@ post-merge:
 ```sh
 go vet ./...
 go test -race ./...
-node --test tests/release.test.mjs
+node --test tests/*.test.mjs
+node scripts/pack-check.mjs
 ```
 
 [文档索引](../README.md) | [发布管理（韩语）](../release-management.md) | [开发指南（韩语）](../../AGENTS.md) | [许可证](../../LICENSE)

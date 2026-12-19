@@ -8,9 +8,32 @@ Envalign es una CLI escrita en Go que sincroniza y verifica archivos `.env` loca
 - **Análisis sin pérdida**: Mantiene signos `=` dentro de los valores, cadenas multilínea con comillas dobles/simples/invertidas (como claves PEM), comentarios en línea, valores activos en el lugar de claves opcionales comentadas (`# REDIS_URL=...`) y los marcadores CRLF/BOM.
 - **Sin exposición de secretos**: La salida de resumen, `--dry-run` y `check` muestra solo nombres de claves y conteos, nunca valores locales existentes.
 
+## Instalación
+
+Elige el método adecuado para tu entorno (una vez publicado públicamente, npm y `go install` no requieren compilación local):
+
+- **npm / npx** (Node.js 18+; descarga el binario precompilado para macOS/Linux/Windows `amd64`/`arm64` desde GitHub Releases y verifica `SHA256SUMS`):
+
+  ```sh
+  npx envalign --dry-run
+  npm install -g envalign
+  ```
+
+- **Go** (Go 1.23+):
+
+  ```sh
+  go install github.com/17-sss/envalign/cmd/envalign@latest
+  ```
+
+- **Desde el código fuente** (funciona directamente en una copia local del repositorio):
+
+  ```sh
+  go build -o ./bin/envalign ./cmd/envalign
+  ```
+
 ## Ejecuta tu primera sincronización
 
-Necesitas Go 1.23 o superior. Desde la raíz del repositorio, compila el binario y prueba con un directorio temporal.
+Desde la raíz del repositorio, compila el binario (o sustituye por `envalign` si lo instalaste globalmente) y prueba con un directorio temporal.
 
 ```sh
 go build -o ./bin/envalign ./cmd/envalign
@@ -86,7 +109,8 @@ post-merge:
 ```sh
 go vet ./...
 go test -race ./...
-node --test tests/release.test.mjs
+node --test tests/*.test.mjs
+node scripts/pack-check.mjs
 ```
 
 [Documentación](../README.md) | [Gestión de versiones (coreano)](../release-management.md) | [Guía de desarrollo (coreano)](../../AGENTS.md) | [Licencia](../../LICENSE)

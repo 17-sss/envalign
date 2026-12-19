@@ -8,9 +8,32 @@ Envalign は、`.env.example` などのテンプレート環境ファイルが�
 - **ロスレス解析**: 値に含まれる `=`、ダブル/シングル/バッククォートの複数行値（PEM 鍵など）、インラインコメント、テンプレート側でコメントアウトされた任意キー（`# REDIS_URL=...`）の有効値のそのまま保持、CRLF/BOM を維持します。
 - **シークレット非出力**: サマリー・`--dry-run`・`check` の出力にはキー名と件数のみを表示し、既存のローカル値は出力しません。
 
+## インストール
+
+環境に合わせてインストール方法を選択できます（公開リリース後はビルド不要で npm・`go install` から利用できます）。
+
+- **npm / npx**（Node.js 18 以上、GitHub Releases の macOS/Linux/Windows `amd64`/`arm64` 事前ビルドバイナリを取得し `SHA256SUMS` を検証して実行）:
+
+  ```sh
+  npx envalign --dry-run
+  npm install -g envalign
+  ```
+
+- **Go**（Go 1.23 以上）:
+
+  ```sh
+  go install github.com/17-sss/envalign/cmd/envalign@latest
+  ```
+
+- **ソースからビルド**（ローカルチェックアウトですぐに実行可能）:
+
+  ```sh
+  go build -o ./bin/envalign ./cmd/envalign
+  ```
+
 ## はじめての同期を実行する
 
-Go 1.23 以上が必要です。リポジトリのルートでバイナリをビルドし、一時ディレクトリで動作を確認できます。
+リポジトリのルートでバイナリをビルドし（グローバルインストール済みの場合は `envalign` に置き換え）、一時ディレクトリで動作を確認できます。
 
 ```sh
 go build -o ./bin/envalign ./cmd/envalign
@@ -86,7 +109,8 @@ post-merge:
 ```sh
 go vet ./...
 go test -race ./...
-node --test tests/release.test.mjs
+node --test tests/*.test.mjs
+node scripts/pack-check.mjs
 ```
 
 [ドキュメント一覧](../README.md) | [リリース管理（韓国語）](../release-management.md) | [作業ガイド（韓国語）](../../AGENTS.md) | [ライセンス](../../LICENSE)
