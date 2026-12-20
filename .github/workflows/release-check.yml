@@ -3,7 +3,7 @@ name: Check Release Versions
 on:
   pull_request:
     branches: [main]
-    types: [synchronize, labeled, unlabeled, reopened]
+    types: [opened, synchronize, labeled, unlabeled, reopened]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Wait for label edits to settle
-        if: github.event.action == 'labeled' || github.event.action == 'unlabeled'
+        if: github.event.action == 'opened' || github.event.action == 'labeled' || github.event.action == 'unlabeled'
         run: sleep 30
       - uses: actions/checkout@v4
         with:

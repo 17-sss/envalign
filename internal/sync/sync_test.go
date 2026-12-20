@@ -242,3 +242,179 @@ func TestSyncTracksEmptyValuesAndCheckOptions(t *testing.T) {
 		t.Fatalf("did not expect empty= in default summary line, got %q", got)
 	}
 }
+
+func TestSyncPreservesHashLeadingValuesWithSpacedTemplateAndInteractive(t *testing.T) {
+	templateDoc := mustParse(t, "TOKEN = default\nEMPTY = default # note\nNEW_HASH = default\n")
+	targetDoc := mustParse(t, "TOKEN=#synthetic\nEMPTY=\n")
+
+	res := Sync(templateDoc, targetDoc, Options{
+		Overrides: map[string]string{
+			"NEW_HASH": "#interactive-secret",
+		},
+	})
+	want := "TOKEN = \"#synthetic\"\nEMPTY = # note\nNEW_HASH = \"#interactive-secret\"\n"
+	if res.Output != want {
+		t.Fatalf("output mismatch:\n--- got ---\n%q\n--- want ---\n%q", res.Output, want)
+	}
+
+	reparsed := mustParse(t, res.Output)
+	active := reparsed.ActiveAssignments()
+	if active["TOKEN"].Value != "#synthetic" {
+		t.Fatalf("TOKEN value corrupted: got %q", active["TOKEN"].Value)
+	}
+	if active["EMPTY"].Value != "" || active["EMPTY"].InlineComment != " # note" {
+		t.Fatalf("EMPTY entry mismatch: %+v", active["EMPTY"])
+	}
+	if active["NEW_HASH"].Value != "#interactive-secret" {
+		t.Fatalf("NEW_HASH value corrupted: got %q", active["NEW_HASH"].Value)
+	}
+
+	// Second run must be byte-for-byte idempotent.
+	second := Sync(templateDoc, reparsed, Options{})
+	if second.Changed || second.Output != res.Output {
+		t.Fatalf("second sync not idempotent: changed=%v out=%q", second.Changed, second.Output)
+	}
+}
+
+func TestSyncPreservesLocalOnlyCommentsAndUnknownLinesUnlessPruned(t *testing.T) {
+	templateDoc := mustParse(t, "# Template Header\nPORT=3000\n")
+	targetDoc := mustParse(t, strings.Join([]string{
+		"# Local staging settings",
+		"# REDIS_URL=redis://localhost:6379",
+		"PORT=8080",
+		"LOCAL.KEY=custom",
+		"",
+	}, "\n"))
+
+	res := Sync(templateDoc, targetDoc, Options{})
+	want := strings.Join([]string{
+		"# Template Header",
+		"PORT=8080",
+		"",
+		ExtraSectionHeader,
+		"# Local staging settings",
+		"# REDIS_URL=redis://localhost:6379",
+		"LOCAL.KEY=custom",
+		"",
+	}, "\n")
+	if res.Output != want {
+		t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", res.Output, want)
+	}
+	if len(res.Extra) != 0 {
+		t.Fatalf("local comments/unknown lines should not count as active extra keys: %+v", res.Extra)
+	}
+
+	// Idempotent on second sync.
+	second := Sync(templateDoc, mustParse(t, res.Output), Options{})
+	if second.Changed || second.Output != res.Output {
+		t.Fatalf("second sync not idempotent:\n--- first ---\n%s--- second ---\n%s", res.Output, second.Output)
+	}
+
+	// Explicit --prune removes them.
+	pruned := Sync(templateDoc, targetDoc, Options{Prune: true})
+	if pruned.Output != "# Template Header\nPORT=8080\n" {
+		t.Fatalf("unexpected pruned output: %q", pruned.Output)
+	}
+}
+
+func TestSyncDoesNotActivateCommentedExampleWhenKeyIsActiveOrDuplicate(t *testing.T) {
+	templateDoc := mustParse(t, strings.Join([]string{
+		"# A=0",
+		"A=1",
+		"# A=2",
+		"# MODE=dev",
+		"# MODE=prod",
+		"",
+	}, "\n"))
+
+	// Creating from nil target then re-syncing must stay idempotent.
+	first := Sync(templateDoc, nil, Options{})
+	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
+	if second.Changed || second.Output != first.Output {
+		t.Fatalf("active+commented template broke idempotency:\n--- first ---\n%s--- second ---\n%s", first.Output, second.Output)
+	}
+
+	// Uncommented optional key with duplicate commented examples only activates once.
+	targetDoc := mustParse(t, "A=custom\nMODE=staging\n")
+	synced := Sync(templateDoc, targetDoc, Options{})
+	want := strings.Join([]string{
+		"# A=0",
+		"A=custom",
+		"# A=2",
+		"MODE=staging",
+		"# MODE=prod",
+		"",
+	}, "\n")
+	if synced.Output != want {
+		t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", synced.Output, want)
+	}
+	again := Sync(templateDoc, mustParse(t, synced.Output), Options{})
+	if again.Changed || again.Output != want {
+		t.Fatalf("duplicate commented optional not idempotent: changed=%v out=%q", again.Changed, again.Output)
+	}
+}
+
+func TestSyncDuplicateActiveTemplateKeyRemainsIdempotent(t *testing.T) {
+	templateDoc := mustParse(t, "A=one # first\nexport A=two # second\n")
+	first := Sync(templateDoc, nil, Options{})
+	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
+	if second.Changed || second.Output != first.Output {
+		t.Fatalf("duplicate active template key not idempotent:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
+	}
+
+	firstOverride := Sync(templateDoc, nil, Options{Overrides: map[string]string{"A": "custom"}})
+	secondOverride := Sync(templateDoc, mustParse(t, firstOverride.Output), Options{})
+	if secondOverride.Changed || secondOverride.Output != firstOverride.Output {
+		t.Fatalf("duplicate active template key with override not idempotent:\n--- first ---\n%q\n--- second ---\n%q", firstOverride.Output, secondOverride.Output)
+	}
+
+	firstExisting := Sync(templateDoc, mustParse(t, "A=custom\n"), Options{})
+	secondExisting := Sync(templateDoc, mustParse(t, firstExisting.Output), Options{})
+	if secondExisting.Changed || secondExisting.Output != firstExisting.Output {
+		t.Fatalf("duplicate active template key with existing target not idempotent:\n--- first ---\n%q\n--- second ---\n%q", firstExisting.Output, secondExisting.Output)
+	}
+
+	// Duplicate active template keys with differing AssignOp spacing and a '#' value.
+	for _, tpl := range []string{"A=one\nA= two\n", "A= one\nA=two\n"} {
+		tplDoc := mustParse(t, tpl)
+		run1 := Sync(tplDoc, mustParse(t, "A=#local\n"), Options{})
+		run2 := Sync(tplDoc, mustParse(t, run1.Output), Options{})
+		if run2.Changed || run2.Output != run1.Output {
+			t.Fatalf("duplicate template %q with #local not idempotent:\n--- first ---\n%q\n--- second ---\n%q", tpl, run1.Output, run2.Output)
+		}
+		if got := mustParse(t, run1.Output).ActiveAssignments()["A"].Value; got != "#local" {
+			t.Fatalf("duplicate template %q corrupted #local value: got %q", tpl, got)
+		}
+	}
+}
+
+func TestSyncTemplateWithTrailingWhitespaceIsIdempotentOnFirstRun(t *testing.T) {
+	templateDoc := mustParse(t, strings.Join([]string{
+		"UNQUOTED=value   ",
+		"QUOTED=\"value\"   ",
+		"EMPTY=   ",
+		"EMPTY_NOTE =   # note",
+		"",
+	}, "\n"))
+
+	first := Sync(templateDoc, nil, Options{})
+	second := Sync(templateDoc, mustParse(t, first.Output), Options{})
+	if second.Changed || second.Output != first.Output {
+		t.Fatalf("template with trailing whitespace required second sync:\n--- first ---\n%q\n--- second ---\n%q", first.Output, second.Output)
+	}
+}
+
+func TestSyncPreservesBOMOnBOMOnlyTarget(t *testing.T) {
+	templateDoc := mustParse(t, "A=1\n")
+	targetDoc := mustParse(t, "\xef\xbb\xbf")
+
+	res := Sync(templateDoc, targetDoc, Options{})
+	want := "\xef\xbb\xbfA=1\n"
+	if res.Output != want {
+		t.Fatalf("expected BOM preserved on BOM-only target: got %q want %q", res.Output, want)
+	}
+	second := Sync(templateDoc, mustParse(t, res.Output), Options{})
+	if second.Changed || second.Output != want {
+		t.Fatalf("second sync on BOM-only target not idempotent: changed=%v out=%q", second.Changed, second.Output)
+	}
+}

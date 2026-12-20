@@ -220,3 +220,62 @@ func TestRenderAssignmentSeparatesTightInlineCommentOnUnquotedValue(t *testing.T
 		t.Fatalf("unexpected re-parsed entry: %+v", entry)
 	}
 }
+
+func TestRenderAssignmentQuotesHashLeadingValueAfterSpacedEquals(t *testing.T) {
+	got := RenderAssignment("", "", "TOKEN", " = ", "#synthetic", QuoteNone, " # note")
+	if got != `TOKEN = "#synthetic" # note` {
+		t.Fatalf("got %q, want %q", got, `TOKEN = "#synthetic" # note`)
+	}
+	doc, err := Parse(got + "\n")
+	if err != nil {
+		t.Fatalf("re-parse failed: %v", err)
+	}
+	entry := doc.ActiveAssignments()["TOKEN"]
+	if entry.Value != "#synthetic" || entry.InlineComment != " # note" {
+		t.Fatalf("re-parsed entry mismatch: %+v", entry)
+	}
+}
+
+func TestRenderAssignmentEmptyValueWithSpacedEqualsIsIdempotent(t *testing.T) {
+	got := RenderAssignment("", "", "TOKEN", " = ", "", QuoteNone, " # note")
+	if got != "TOKEN = # note" {
+		t.Fatalf("got %q, want %q", got, "TOKEN = # note")
+	}
+	doc, err := Parse(got + "\n")
+	if err != nil {
+		t.Fatalf("re-parse failed: %v", err)
+	}
+	entry := doc.ActiveAssignments()["TOKEN"]
+	if entry.Value != "" || entry.InlineComment != " # note" {
+		t.Fatalf("re-parsed entry mismatch: %+v", entry)
+	}
+	second := RenderAssignment("", "", "TOKEN", " = ", entry.RawValue, entry.Quote, entry.InlineComment)
+	if second != got {
+		t.Fatalf("not idempotent: first=%q second=%q", got, second)
+	}
+}
+
+func TestParseRejectsBareCRLineEndings(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"unquoted value with bare CR", "A=one\rBAD LINE\rB=two\r"},
+		{"comment with bare CR", "# header\rSECRET=1\n"},
+		{"blank line with bare CR", "   \r"},
+		{"trailing bare CR after quote", "A=\"1\"\rB=2\n"},
+		{"unrecognized line with bare CR", "BAD\rLINE\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.input)
+			if err == nil {
+				t.Fatalf("expected parse error for bare CR input %q", tc.input)
+			}
+			var pe *ParseError
+			if !errors.As(err, &pe) || !strings.Contains(pe.Message, "bare carriage return") {
+				t.Fatalf("unexpected error for %q: %v", tc.input, err)
+			}
+		})
+	}
+}

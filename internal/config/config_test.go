@@ -120,7 +120,59 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 			content: `{"targets": [{"template": "a/.env.example", "target": "shared.env"}, {"template": "b/.env.example", "target": "./shared.env"}]}`,
 			wantErr: "same target file",
 		},
+		{
+			name:    "cross target template collision",
+			content: `{"targets": [{"template": "a/.env.example", "target": "b/.env.example"}, {"template": "b/.env.example", "target": "b/.env"}]}`,
+			wantErr: "collides with",
+		},
+		{
+			name:    "backup collides with another target",
+			content: `{"targets": [{"template": "a/.env.example", "target": "app.env", "backup": true}, {"template": "b/.env.example", "target": "app.env.bak"}]}`,
+			wantErr: "backup collides",
+		},
+		{
+			name:    "backup collides with template",
+			content: `{"targets": [{"template": "a/.env.example", "target": "app.env", "backup": true}, {"template": "app.env.bak", "target": "b/.env"}]}`,
+			wantErr: "backup collides",
+		},
+		{
+			name:    "explicit empty target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": ""}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit whitespace target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": "   "}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit null target path",
+			content: `{"targets": [{"template": "a/.env.example", "target": null}]}`,
+			wantErr: "not null",
+		},
+		{
+			name:    "explicit empty template path",
+			content: `{"targets": [{"template": ""}]}`,
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "explicit null dir path",
+			content: `{"targets": [{"dir": null}]}`,
+			wantErr: "not null",
+		},
+		{
+			name:    "null single target entry",
+			content: `{"prune": true, "targets": [null]}`,
+			wantErr: "must be an object, not null",
+		},
+		{
+			name:    "null entry in multi target array",
+			content: `{"targets": [{"dir": "a"}, null]}`,
+			wantErr: "must be an object, not null",
+		},
 	}
+
+	writeFile(t, filepath.Join(root, "app.env.bak"), "X=1\n")
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,10 +186,54 @@ func TestLoadRejectsInvalidConfigsAndDuplicateTargets(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsSymlinkedDirectoryAliasForNonExistentTarget(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "apps/api/.env.example"), "A=1\n")
+	if err := os.Symlink(filepath.Join(root, "apps/api"), filepath.Join(root, "api-link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	cfgPath := filepath.Join(root, DefaultFileName)
+	writeFile(t, cfgPath, `{"targets": [{"dir": "apps/api"}, {"dir": "api-link"}]}`)
+
+	if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "same target file") {
+		t.Fatalf("expected symlink-directory duplicate target error, got: %v", err)
+	}
+}
+
 func TestDiscoverReturnsFalseWhenAbsent(t *testing.T) {
 	dir := t.TempDir()
 	path, found, err := Discover(dir)
 	if err != nil || found || path != "" {
 		t.Fatalf("Discover got (%q, %v, %v), want (\"\", false, nil)", path, found, err)
+	}
+}
+
+func TestDiscoverAndLoadRejectDanglingConfigSymlink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, DefaultFileName)
+	if err := os.Symlink(filepath.Join(dir, "missing-shared.json"), link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	if _, found, err := Discover(dir); err == nil || found || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Fatalf("expected dangling symlink error from Discover, got found=%v err=%v", found, err)
+	}
+	if _, err := Load(link); err == nil || !strings.Contains(err.Error(), "cannot be resolved") {
+		t.Fatalf("expected dangling symlink error from Load, got err=%v", err)
+	}
+}
+
+func TestConfigRejectsDirectoryQualifiedFilePaths(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, ".envalign.json")
+	writeFile(t, cfgFile, `{"targets": [{"dir": "."}]}`)
+
+	for _, bad := range []string{cfgFile + "/", cfgFile + "/.", dir + "/."} {
+		if _, err := ResolvePath(dir, bad); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("ResolvePath(%q): expected directory-qualified rejection, got %v", bad, err)
+		}
+		if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), "refers to a directory") {
+			t.Fatalf("Load(%q): expected directory-qualified rejection, got %v", bad, err)
+		}
 	}
 }

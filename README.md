@@ -4,9 +4,9 @@
 
 Envalign is a Go CLI that synchronizes and checks gitignored local env files (such as `.env` or `.env.local`) against an updated template (such as `.env.example`, `.env.sample`, or `.env.template`) without losing existing values, quotes, multiline entries, or comments.
 
-- **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template are kept under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`.
+- **Safe by default**: Existing local values (including intentionally blank `KEY=`) are preserved. Keys removed from the template—along with local-only comments and commented-out entries—are preserved under `# --- Extra / Deprecated (not in template) ---` unless you explicitly pass `--prune`. Symlink or non-regular targets, unrecognized template/target syntax, path/backup collisions, and concurrent edits detected before the final atomic rename abort safely instead of overwriting data (uncoordinated writes racing inside the final filesystem rename window cannot be eliminated without external file locking).
 - **Lossless parsing**: Preserves `=` inside values, double/single/backtick multiline values (such as PEM keys), inline comments, active values for commented optional keys (`# REDIS_URL=...`) in place, and CRLF/BOM markers.
-- **No secret echo**: Summary, `--dry-run`, `--diff`, and `check` output never print existing local secret values—masked diffs replace local values with `<preserved>` or `<redacted>`.
+- **No secret echo**: Summary, `--dry-run`, `--diff`, and `check` output never print existing local secret values or local-only comments—masked diffs replace local values with `<preserved>` or `<redacted>` and redact non-template comments.
 - **Monorepo ready**: Configure multiple template/target pairs in `.envalign.json` and sync or check all of them in a single command.
 
 ## Installation
@@ -20,7 +20,7 @@ Choose the option that fits your environment:
   npm install -g envalign-cli
   ```
 
-- **Go** (Go 1.23+):
+- **Go** (Go 1.25+):
 
   ```sh
   go install github.com/17-sss/envalign/cmd/envalign@latest
@@ -89,8 +89,8 @@ envalign sync --template .env.sample --target .env.local --backup
 | `-c, --check` | Check sync status without modifying files (same as `envalign check`) |
 | `--strict` | With `check`/`--check`, also fail (exit code `1`) when extra keys exist |
 | `--disallow-empty` | With `check`/`--check`, also fail (exit code `1`) when a present template key has an empty value |
-| `--prune` | Remove target-only keys instead of preserving them in the extra section |
-| `-b, --backup` | Write `<target>.bak` before overwriting an existing target |
+| `--prune` | Remove target-only keys and local-only comments/entries instead of preserving them in the extra section |
+| `-b, --backup` | Write `<target>.bak` (`0600` on Unix; inherits parent directory ACLs on Windows) before overwriting an existing target |
 | `-i, --interactive` | Prompt on stdin for values of newly added keys |
 | `-v, --version` | Print embedded `VERSION` (same as `envalign version`) |
 
@@ -123,7 +123,7 @@ envalign --dry-run --diff
 envalign sync
 ```
 
-All configured targets are validated and parsed before any file is written, and duplicate resolved target paths are rejected.
+All configured targets are validated and parsed before any file is written, and collisions across targets, templates, backups, and the config file are rejected.
 
 ## Git hooks and CI (`check`)
 

@@ -2,7 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash, timingSafeEqual} from 'node:crypto';
 import {
   accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync,
-  mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync,
+  mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import {homedir} from 'node:os';
 import {dirname, join} from 'node:path';
@@ -72,7 +72,11 @@ export function parseChecksums(raw) {
     if (!match) {
       throw new Error(`Malformed SHA256SUMS line: ${trimmed}`);
     }
-    map.set(match[2].trim(), match[1].toLowerCase());
+    const filename = match[2].trim();
+    if (map.has(filename)) {
+      throw new Error(`Duplicate SHA256SUMS entry for ${filename}`);
+    }
+    map.set(filename, match[1].toLowerCase());
   }
   return map;
 }
@@ -250,12 +254,18 @@ export async function ensureBinary({
   arch = process.arch,
   fetchImpl = fetch,
 }) {
-  const overridePath = env.ENVALIGN_BINARY_PATH?.trim();
-  if (overridePath) {
-    if (!isRegularFile(overridePath)) {
+  const overridePath = env.ENVALIGN_BINARY_PATH;
+  if (typeof overridePath === 'string' && overridePath.trim() !== '') {
+    let stat;
+    try {
+      stat = lstatSync(overridePath);
+    } catch {
       throw new Error(`ENVALIGN_BINARY_PATH does not point to an existing file: ${overridePath}`);
     }
-    return overridePath;
+    if (!stat.isFile()) {
+      throw new Error(`ENVALIGN_BINARY_PATH does not point to a regular file: ${overridePath}`);
+    }
+    return realpathSync.native(overridePath);
   }
 
   const target = resolvePlatformTarget(platform, arch);

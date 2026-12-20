@@ -23,8 +23,8 @@ Git 태그와 GitHub Release 이름은 Go 모듈 호환을 위해 `v` 접두사�
 `VERSION`과 `package.json`의 `version`은 PR에서 직접 수정하지 않는다. `VERSION`을 처음 등록하는 초기 PR은 `release:none`으로 처리한다.
 단순 경로 대신 실제 CLI 사용자가 받는 명령·옵션·파일 처리 계약으로 라벨을 판단한다.
 
-체크는 PR 코드 갱신(`synchronize`)·라벨 변경(`labeled`, `unlabeled`)·재오픈(`reopened`)에서 실행된다.
-라벨 변경 시 30초간 안정화를 기다리며 이전 head·라벨에 대한 이벤트는 건너뛰고 최신 이벤트가 검증한다.
+체크는 PR 생성(`opened`)·코드 갱신(`synchronize`)·라벨 변경(`labeled`, `unlabeled`)·재오픈(`reopened`)에서 실행된다.
+PR 생성·라벨 변경 시 30초간 안정화를 기다리며 이전 head·라벨에 대한 이벤트는 건너뛰고 최신 이벤트가 검증한다.
 PR 생성 직후 라벨을 붙여 체크를 시작한다. 여러 `release:*` 라벨, 알 수 없는 `release:*` 라벨,
 `major`·`minor`·`patch` 단독 라벨, 수동 `VERSION`/`package.json` 버전 변경은 실패한다.
 

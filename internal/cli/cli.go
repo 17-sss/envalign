@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/17-sss/envalign"
@@ -45,12 +47,14 @@ type cliOptions struct {
 }
 
 type targetJob struct {
-	name          string
-	paths         resolve.Paths
-	strict        bool
-	disallowEmpty bool
-	prune         bool
-	backup        bool
+	name            string
+	paths           resolve.Paths
+	templatePathRes pathResolution
+	targetPathRes   pathResolution
+	strict          bool
+	disallowEmpty   bool
+	prune           bool
+	backup          bool
 }
 
 type preparedJob struct {
@@ -58,6 +62,7 @@ type preparedJob struct {
 	templateDoc *dotenv.Document
 	targetDoc   *dotenv.Document
 	targetRaw   string
+	snapshot    targetSnapshot
 	res         *envsync.Result
 }
 
@@ -95,8 +100,20 @@ func Run(args []string, streams IO) int {
 }
 
 func runSyncOrCheck(opts cliOptions, streams IO) int {
-	jobs, fromConfig, err := buildTargetJobs(opts)
+	origCwd, err := os.Getwd()
 	if err != nil {
+		fmt.Fprintf(streams.Stderr, "envalign: resolve working directory: %v\n", err)
+		return ExitError
+	}
+
+	jobs, configPath, configRaw, configPathRes, err := buildTargetJobs(opts, origCwd)
+	if err != nil {
+		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+		return ExitError
+	}
+	fromConfig := configPath != ""
+
+	if err := validateJobPaths(jobs, configPath, opts.command == "check"); err != nil {
 		fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 		return ExitError
 	}
@@ -104,30 +121,138 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	// Read and parse every target upfront so a syntax or I/O error in a later
 	// target never leaves earlier targets partially modified.
 	prepared := make([]preparedJob, 0, len(jobs))
-	for _, job := range jobs {
-		templateBytes, err := os.ReadFile(job.paths.Template)
-		if err != nil {
-			fmt.Fprintf(streams.Stderr, "envalign: read template %s: %v\n", job.paths.Template, err)
+	defer func() {
+		for i := range prepared {
+			prepared[i].snapshot.close()
+		}
+	}()
+	needSnapshots := opts.command == "sync" && !opts.dryRun
+	var configSnap inputFileSnapshot
+	hasConfigSnap := false
+	if needSnapshots && configPath != "" {
+		if err := configPathRes.verify("config"); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 			return ExitError
 		}
-		templateDoc, err := dotenv.Parse(string(templateBytes))
+		configSnap, err = captureInputSnapshot("config", configPath)
+		if err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+		configSnap.pathRes = configPathRes
+		if configSnap.raw != configRaw {
+			fmt.Fprintf(streams.Stderr, "envalign: config %s changed while envalign was running; aborting (rerun envalign)\n", configPath)
+			return ExitError
+		}
+		if err := configSnap.pathRes.verify("config"); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+		hasConfigSnap = true
+	}
+
+	for _, job := range jobs {
+		var templateRaw string
+		var templateSnap inputFileSnapshot
+		if needSnapshots {
+			if err := job.templatePathRes.verify("template"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			templateSnap, err = captureInputSnapshot("template", job.paths.Template)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			templateSnap.pathRes = job.templatePathRes
+			if err := templateSnap.pathRes.verify("template"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			templateRaw = templateSnap.raw
+		} else {
+			templateBytes, err := os.ReadFile(job.paths.Template)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: read template %s: %v\n", job.paths.Template, err)
+				return ExitError
+			}
+			templateRaw = string(templateBytes)
+		}
+		templateDoc, err := dotenv.Parse(templateRaw)
 		if err != nil {
 			fmt.Fprintf(streams.Stderr, "envalign: parse template %s: %v\n", job.paths.Template, err)
+			return ExitError
+		}
+		if unknownLines := templateDoc.UnknownLines(); len(unknownLines) > 0 {
+			fmt.Fprintf(
+				streams.Stderr,
+				"envalign: template %s contains unrecognized syntax on line(s) %s; fix or comment out those lines before syncing\n",
+				job.paths.Template,
+				formatLineNumbers(unknownLines),
+			)
+			return ExitError
+		}
+		if dups := templateDoc.DuplicateKeys(); len(dups) > 0 {
+			fmt.Fprintf(
+				streams.Stderr,
+				"envalign: template %s contains duplicate active key %q on line %d; remove or comment out duplicates before syncing\n",
+				job.paths.Template,
+				dups[0].Key,
+				dups[0].Line,
+			)
 			return ExitError
 		}
 
 		var targetRaw string
 		var targetDoc *dotenv.Document
-		if job.paths.TargetExists {
+		var snapshot targetSnapshot
+		if needSnapshots {
+			if err := job.targetPathRes.verify("target"); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			snapshot, err = openTargetSnapshot(job.paths.Target, job.paths.TargetExists, job.backup)
+			if err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			snapshot.targetPathRes = job.targetPathRes
+			snapshot.hasTemplate = true
+			snapshot.template = templateSnap
+			if hasConfigSnap {
+				snapshot.hasConfig = true
+				snapshot.config = configSnap
+			}
+			if err := snapshot.targetPathRes.verify("target"); err != nil {
+				snapshot.close()
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+			targetRaw = snapshot.target.raw
+		} else if job.paths.TargetExists {
 			targetBytes, err := os.ReadFile(job.paths.Target)
 			if err != nil {
 				fmt.Fprintf(streams.Stderr, "envalign: read target %s: %v\n", job.paths.Target, err)
 				return ExitError
 			}
 			targetRaw = string(targetBytes)
+		}
+
+		if job.paths.TargetExists {
 			targetDoc, err = dotenv.Parse(targetRaw)
 			if err != nil {
+				snapshot.close()
 				fmt.Fprintf(streams.Stderr, "envalign: parse target %s: %v\n", job.paths.Target, err)
+				return ExitError
+			}
+			if unknownLines := targetDoc.UnknownLines(); len(unknownLines) > 0 {
+				snapshot.close()
+				fmt.Fprintf(
+					streams.Stderr,
+					"envalign: target %s contains unrecognized syntax on line(s) %s; fix or comment out those lines before syncing\n",
+					job.paths.Target,
+					formatLineNumbers(unknownLines),
+				)
 				return ExitError
 			}
 		}
@@ -142,6 +267,7 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 			templateDoc: templateDoc,
 			targetDoc:   targetDoc,
 			targetRaw:   targetRaw,
+			snapshot:    snapshot,
 			res:         res,
 		})
 	}
@@ -226,26 +352,88 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 		return ExitOK
 	}
 
-	updatedCount := 0
+	// Verify config, all templates, and all changed target/backup snapshots are
+	// still intact before writing any file.
+	if hasConfigSnap {
+		if err := verifyInputSnapshot(configSnap); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+	}
 	for _, p := range prepared {
+		if p.snapshot.hasTemplate {
+			if err := verifyInputSnapshot(p.snapshot.template); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+		}
+		if !p.res.Changed {
+			continue
+		}
+		if err := verifyBeforeBackupWrite(p.snapshot); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+	}
+
+	updatedCount := 0
+	for i := range prepared {
+		p := &prepared[i]
 		if !p.res.Changed {
 			fmt.Fprintf(streams.Stdout, "%s: %s -> %s (already up to date; %s)\n", formatPrefix("envalign", p.job.name), p.job.paths.Template, p.job.paths.Target, p.res.FormatSummaryLine())
 			continue
 		}
 
-		mode := targetFileMode(p.job.paths.Target, p.job.paths.TargetExists)
+		if err := verifyBeforeBackupWrite(p.snapshot); err != nil {
+			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+			return ExitError
+		}
+
+		mode := p.snapshot.targetMode()
 		if p.job.backup && p.job.paths.TargetExists {
 			backupPath := p.job.paths.Target + ".bak"
-			if err := writeFileAtomic(backupPath, p.targetRaw, mode); err != nil {
-				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, err)
+			verifyBackup := func() error {
+				return verifyBeforeBackupWrite(p.snapshot)
+			}
+			verifyBackupFast := func() error {
+				return verifyBeforeBackupWriteFast(p.snapshot)
+			}
+			var bakInfo os.FileInfo
+			var bakACL fileACL
+			var bakErr error
+			if !p.snapshot.backup.existed {
+				bakInfo, bakACL, bakErr = writeNewFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, verifyBackup, verifyBackupFast)
+			} else {
+				bakInfo, bakACL, bakErr = writeFileAtomic(p.snapshot.dh, backupPath, p.targetRaw, backupFileMode, fileOwner{}, fileACL{}, verifyBackup, verifyBackupFast)
+			}
+			if bakErr != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: write backup %s: %v\n", backupPath, bakErr)
+				return ExitError
+			}
+			p.snapshot.recordPublishedBackup(p.targetRaw, bakInfo, bakACL)
+			if err := verifyBeforeTargetWrite(p.snapshot); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
 				return ExitError
 			}
 			fmt.Fprintf(streams.Stdout, "%s: backup written to %s\n", formatPrefix("envalign", p.job.name), backupPath)
 		}
 
-		if err := writeFileAtomic(p.job.paths.Target, p.res.Output, mode); err != nil {
-			fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
-			return ExitError
+		verifyTarget := func() error {
+			return verifyBeforeTargetWrite(p.snapshot)
+		}
+		verifyTargetFast := func() error {
+			return verifyBeforeTargetWriteFast(p.snapshot)
+		}
+		if !p.job.paths.TargetExists {
+			if _, _, err := writeNewFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, verifyTarget, verifyTargetFast); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
+		} else {
+			if _, _, err := writeFileAtomic(p.snapshot.dh, p.job.paths.Target, p.res.Output, mode, p.snapshot.targetOwner(), p.snapshot.targetACL(), verifyTarget, verifyTargetFast); err != nil {
+				fmt.Fprintf(streams.Stderr, "envalign: %v\n", err)
+				return ExitError
+			}
 		}
 
 		updatedCount++
@@ -263,19 +451,34 @@ func runSyncOrCheck(opts cliOptions, streams IO) int {
 	return ExitOK
 }
 
-func buildTargetJobs(opts cliOptions) ([]targetJob, bool, error) {
+func buildTargetJobs(opts cliOptions, origCwd string) ([]targetJob, string, string, pathResolution, error) {
 	if opts.configPath != "" {
-		resolvedConfig := cfgpkg.ResolvePath(opts.dir, opts.configPath)
-		return loadConfigJobs(resolvedConfig, opts)
+		resolvedConfig, err := cfgpkg.ResolvePath(opts.dir, opts.configPath)
+		if err != nil {
+			return nil, "", "", pathResolution{}, err
+		}
+		cfgRes := pathResolution{
+			anchor:   origCwd,
+			steps:    []string{opts.dir, opts.configPath},
+			expected: absFromAnchor(origCwd, resolvedConfig),
+		}
+		jobs, raw, err := loadConfigJobs(resolvedConfig, opts, origCwd)
+		return jobs, resolvedConfig, raw, cfgRes, err
 	}
 
 	if opts.template == "" && opts.target == "" {
 		discovered, found, err := cfgpkg.Discover(opts.dir)
 		if err != nil {
-			return nil, false, err
+			return nil, "", "", pathResolution{}, err
 		}
 		if found {
-			return loadConfigJobs(discovered, opts)
+			cfgRes := pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, cfgpkg.DefaultFileName},
+				expected: absFromAnchor(origCwd, discovered),
+			}
+			jobs, raw, err := loadConfigJobs(discovered, opts, origCwd)
+			return jobs, discovered, raw, cfgRes, err
 		}
 	}
 
@@ -285,44 +488,111 @@ func buildTargetJobs(opts cliOptions) ([]targetJob, bool, error) {
 		Target:   opts.target,
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, "", "", pathResolution{}, err
+	}
+
+	tplStep := opts.template
+	if tplStep == "" {
+		tplStep = filepath.Base(paths.Template)
+	}
+	tgtStep := opts.target
+	if tgtStep == "" {
+		tgtStep = filepath.Base(paths.Target)
 	}
 
 	return []targetJob{
 		{
-			paths:         paths,
+			paths: paths,
+			templatePathRes: pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, tplStep},
+				expected: absFromAnchor(origCwd, paths.Template),
+			},
+			targetPathRes: pathResolution{
+				anchor:   origCwd,
+				steps:    []string{opts.dir, tgtStep},
+				expected: absFromAnchor(origCwd, paths.Target),
+			},
 			strict:        opts.strict,
 			disallowEmpty: opts.disallowEmpty,
 			prune:         opts.prune,
 			backup:        opts.backup,
 		},
-	}, false, nil
+	}, "", "", pathResolution{}, nil
 }
 
-func loadConfigJobs(configPath string, opts cliOptions) ([]targetJob, bool, error) {
+func loadConfigJobs(configPath string, opts cliOptions, origCwd string) ([]targetJob, string, error) {
 	loaded, err := cfgpkg.Load(configPath)
 	if err != nil {
-		return nil, true, err
+		return nil, "", err
 	}
+	configDir := filepath.Dir(absFromAnchor(origCwd, loaded.Path))
 	jobs := make([]targetJob, 0, len(loaded.Targets))
 	for _, t := range loaded.Targets {
+		tplStep := t.RawTemplate
+		if tplStep == "" {
+			tplStep = filepath.Base(t.Paths.Template)
+		}
+		tgtStep := t.RawTarget
+		if tgtStep == "" {
+			tgtStep = filepath.Base(t.Paths.Target)
+		}
 		jobs = append(jobs, targetJob{
-			name:          t.Name,
-			paths:         t.Paths,
+			name:  t.Name,
+			paths: t.Paths,
+			templatePathRes: pathResolution{
+				anchor:   configDir,
+				steps:    []string{t.RawDir, tplStep},
+				expected: absFromAnchor(origCwd, t.Paths.Template),
+			},
+			targetPathRes: pathResolution{
+				anchor:   configDir,
+				steps:    []string{t.RawDir, tgtStep},
+				expected: absFromAnchor(origCwd, t.Paths.Target),
+			},
 			strict:        opts.strict || t.Strict,
 			disallowEmpty: opts.disallowEmpty || t.DisallowEmpty,
 			prune:         opts.prune || t.Prune,
 			backup:        opts.backup || t.Backup,
 		})
 	}
-	return jobs, true, nil
+	return jobs, loaded.Raw, nil
+}
+
+func validateJobPaths(jobs []targetJob, configPath string, isCheck bool) error {
+	items := make([]resolve.PathItem, len(jobs))
+	for i, job := range jobs {
+		label := fmt.Sprintf("target #%d", i+1)
+		if job.name != "" {
+			label = fmt.Sprintf("target #%d (%q)", i+1, job.name)
+		}
+		backup := ""
+		if !isCheck && job.backup {
+			backup = job.paths.Target + ".bak"
+		}
+		items[i] = resolve.PathItem{
+			Label:    label,
+			Template: job.paths.Template,
+			Target:   job.paths.Target,
+			Backup:   backup,
+		}
+	}
+	return resolve.CheckPathConflicts(items, configPath)
+}
+
+func formatLineNumbers(lines []int) string {
+	parts := make([]string, len(lines))
+	for i, n := range lines {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func promptAddedKeys(reader *bufio.Reader, templateDoc *dotenv.Document, added []envsync.KeyChange, out io.Writer) (map[string]string, error) {
 	defaults := templateDoc.ActiveAssignments()
 	overrides := make(map[string]string)
 
-	for _, item := range added {
+	for idx, item := range added {
 		defVal := defaults[item.Key].Value
 		if defVal != "" {
 			fmt.Fprintf(out, "%s [default: %s]: ", item.Key, defVal)
@@ -331,15 +601,23 @@ func promptAddedKeys(reader *bufio.Reader, templateDoc *dotenv.Document, added [
 		}
 
 		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				trimmed := strings.TrimRight(line, "\r\n")
+				if trimmed == "" {
+					return nil, fmt.Errorf("unexpected EOF while prompting for %s", item.Key)
+				}
+				overrides[item.Key] = trimmed
+				if idx+1 < len(added) {
+					return nil, fmt.Errorf("unexpected EOF while prompting for %s", added[idx+1].Key)
+				}
+				break
+			}
 			return nil, err
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if line != "" {
-			overrides[item.Key] = line
-		}
-		if errors.Is(err, io.EOF) {
-			break
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed != "" {
+			overrides[item.Key] = trimmed
 		}
 	}
 
@@ -507,13 +785,23 @@ func parseArgs(args []string) (cliOptions, error) {
 
 		nextValue := func() (string, error) {
 			if hasInline {
+				if strings.TrimSpace(inlineVal) == "" {
+					return "", fmt.Errorf("flag %s requires a non-empty path", name)
+				}
 				return inlineVal, nil
 			}
 			if i+1 >= len(args) {
 				return "", fmt.Errorf("flag %s requires a value", name)
 			}
+			next := args[i+1]
+			if isKnownFlagToken(next) {
+				return "", fmt.Errorf("flag %s requires a value (got flag %s; pass %s=%s or ./%s for a literal path)", name, next, name, next, next)
+			}
+			if strings.TrimSpace(next) == "" {
+				return "", fmt.Errorf("flag %s requires a non-empty path", name)
+			}
 			i++
-			return args[i], nil
+			return next, nil
 		}
 
 		switch name {
@@ -527,9 +815,6 @@ func parseArgs(args []string) (cliOptions, error) {
 			v, err := nextValue()
 			if err != nil {
 				return cliOptions{}, err
-			}
-			if strings.TrimSpace(v) == "" {
-				return cliOptions{}, errors.New("flag --config requires a non-empty path")
 			}
 			opts.configPath = v
 		case "-t", "--template":
@@ -602,6 +887,9 @@ func parseArgs(args []string) (cliOptions, error) {
 		if opts.template != "" || opts.target != "" {
 			return cliOptions{}, errors.New("cannot mix positional <template> <target> with --template or --target")
 		}
+		if strings.TrimSpace(positionals[0]) == "" || strings.TrimSpace(positionals[1]) == "" {
+			return cliOptions{}, errors.New("positional <template> and <target> paths must not be empty")
+		}
 		opts.template = positionals[0]
 		opts.target = positionals[1]
 	default:
@@ -637,6 +925,37 @@ func parseArgs(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
+func isKnownFlagToken(arg string) bool {
+	if arg == "--" {
+		return true
+	}
+	name := arg
+	if strings.HasPrefix(arg, "--") {
+		if eq := strings.IndexByte(arg, '='); eq >= 0 {
+			name = arg[:eq]
+		}
+	}
+	switch name {
+	case "-h", "--help",
+		"-v", "--version",
+		"--config",
+		"-t", "--template",
+		"-o", "--target",
+		"-d", "--dir",
+		"-c", "--check",
+		"--strict",
+		"--disallow-empty",
+		"-n", "--dry-run",
+		"--diff",
+		"--prune",
+		"-b", "--backup",
+		"-i", "--interactive":
+		return true
+	default:
+		return false
+	}
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprint(w, `envalign - sync local .env files from a template without losing values or layout
 
@@ -656,7 +975,7 @@ Flags:
   -c, --check            Verify target against template without modifying files (exit 1 if out of sync)
       --strict           With check/--check, also fail if extra keys exist in target
       --disallow-empty   With check/--check, also fail if a present template key has an empty value
-      --prune            Remove keys in target that are absent from template (default keeps them at bottom)
+      --prune            Remove target-only keys and local-only comments/entries instead of keeping them in the extra section
   -b, --backup           Write <target>.bak before updating an existing target file
   -i, --interactive      Prompt for values of newly added keys
   -v, --version          Print version and exit

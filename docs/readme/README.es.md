@@ -4,9 +4,9 @@
 
 Envalign es una CLI escrita en Go que sincroniza y verifica archivos `.env` locales ignorados por Git (como `.env` o `.env.local`) a partir de una plantilla actualizada (como `.env.example`, `.env.sample` o `.env.template`) sin perder valores existentes, comillas, valores multilínea ni comentarios.
 
-- **Seguro por defecto**: Conserva los valores locales existentes (incluido `KEY=` vacío a propósito). Las claves eliminadas de la plantilla se conservan al final en la sección `# --- Extra / Deprecated (not in template) ---`, salvo que se indique `--prune`.
+- **Seguro por defecto**: Conserva los valores locales existentes (incluido `KEY=` vacío a propósito). Las claves eliminadas de la plantilla, junto con comentarios locales y entradas comentadas, se conservan al final en la sección `# --- Extra / Deprecated (not in template) ---`, salvo que se indique `--prune`. Los destinos que sean enlaces simbólicos o archivos especiales, sintaxis de plantilla/local no reconocida, colisiones de rutas/copias de seguridad y los cambios concurrentes detectados antes del renombrado atómico final se detienen de forma segura en lugar de sobrescribirse (sin un bloqueo externo de archivos, no se puede eliminar la ventana residual de carrera justo en el renombrado final del sistema de archivos).
 - **Análisis sin pérdida**: Mantiene signos `=` dentro de los valores, cadenas multilínea con comillas dobles/simples/invertidas (como claves PEM), comentarios en línea, valores activos en el lugar de claves opcionales comentadas (`# REDIS_URL=...`) y los marcadores CRLF/BOM.
-- **Sin exposición de secretos**: La salida de resumen, `--dry-run`, `--diff` y `check` nunca muestra valores locales existentes; el diff enmascarado los sustituye por `<preserved>` o `<redacted>`.
+- **Sin exposición de secretos**: La salida de resumen, `--dry-run`, `--diff` y `check` nunca muestra valores locales existentes ni comentarios locales; el diff enmascarado sustituye los valores locales por `<preserved>` o `<redacted>` y oculta comentarios ajenos a la plantilla.
 - **Listo para monorepos**: Declara múltiples pares plantilla/destino en `.envalign.json` y sincroniza o comprueba todos con un solo comando.
 
 ## Instalación
@@ -20,7 +20,7 @@ Elige el método adecuado para tu entorno:
   npm install -g envalign-cli
   ```
 
-- **Go** (Go 1.23+):
+- **Go** (Go 1.25+):
 
   ```sh
   go install github.com/17-sss/envalign/cmd/envalign@latest
@@ -89,8 +89,8 @@ envalign sync --template .env.sample --target .env.local --backup
 | `-c, --check` | Comprueba el estado de sincronización sin modificar archivos (igual que `envalign check`) |
 | `--strict` | Con `check`/`--check`, también falla (código `1`) si existen claves extra |
 | `--disallow-empty` | Con `check`/`--check`, también falla (código `1`) si una clave de plantilla tiene valor vacío |
-| `--prune` | Elimina claves ausentes de la plantilla en lugar de conservarlas en la sección extra |
-| `-b, --backup` | Crea `<target>.bak` antes de sobrescribir un destino existente |
+| `--prune` | Elimina claves ausentes de la plantilla y comentarios/entradas locales en lugar de conservarlos en la sección extra |
+| `-b, --backup` | Crea `<target>.bak` antes de sobrescribir un destino existente (`0600` en Unix; hereda las ACL del directorio padre en Windows) |
 | `-i, --interactive` | Solicita por entrada estándar los valores de claves nuevas |
 | `-v, --version` | Muestra la versión integrada en `VERSION` (igual que `envalign version`) |
 
@@ -123,7 +123,7 @@ envalign --dry-run --diff
 envalign sync
 ```
 
-Todos los destinos configurados se validan y analizan antes de escribir cualquier archivo, y se rechazan rutas de destino duplicadas.
+Todos los destinos configurados se validan y analizan antes de escribir cualquier archivo, y se rechazan las colisiones entre destinos, plantillas, copias de seguridad y el archivo de configuración.
 
 ## Integración con Git hooks y CI (`check`)
 

@@ -58,10 +58,10 @@ func TestMaskedDiffHidesAllTargetSecretsWhileShowingLayoutAndAdditions(t *testin
 		" # REDIS_URL=redis://localhost:6379\n",
 		" API_KEY=<preserved>\n",
 		" PEM_KEY=<preserved>\n",
-		"-# OLD_COMMENTED_SECRET=<redacted>\n",
-		"-<redacted unknown line>\n",
 		"+" + ExtraSectionHeader + "\n",
+		" # OLD_COMMENTED_SECRET=<redacted>\n",
 		" LEGACY_SECRET=<preserved>\n",
+		" <redacted unknown line>\n",
 	}
 	for _, frag := range expectedFragments {
 		if !strings.Contains(diff, frag) {
@@ -166,6 +166,44 @@ func TestMaskedDiffSeparatesDistantHunks(t *testing.T) {
 	}
 }
 
+func TestMaskedDiffRedactsLocalCommentsAndInlineComments(t *testing.T) {
+	templateDoc := mustParse(t, "# Public Header\nA=1 # public note\nEMPTY=\n")
+	targetDoc := mustParse(t, strings.Join([]string{
+		"# token = synthetic_lower",
+		"# API-KEY=synthetic_hyphen",
+		"# backup password is hunter2",
+		"A=secret_val # local inline secret_inline",
+		"EMPTY= # empty inline secret_empty_inline",
+		"",
+	}, "\n"))
+
+	for _, prune := range []bool{false, true} {
+		res := Sync(templateDoc, targetDoc, Options{Prune: prune})
+		diff := res.MaskedDiff(".env")
+		if diff == "" {
+			t.Fatalf("prune=%v: expected non-empty diff", prune)
+		}
+		for _, leaked := range []string{
+			"synthetic_lower",
+			"synthetic_hyphen",
+			"hunter2",
+			"secret_val",
+			"secret_inline",
+			"secret_empty_inline",
+		} {
+			if strings.Contains(diff, leaked) {
+				t.Fatalf("prune=%v: leaked %q in diff:\n%s", prune, leaked, diff)
+			}
+		}
+		if !strings.Contains(diff, "# <redacted local comment>") {
+			t.Fatalf("prune=%v: expected redacted local comment marker in diff:\n%s", prune, diff)
+		}
+		if !strings.Contains(diff, "A=<preserved> # <redacted comment>") {
+			t.Fatalf("prune=%v: expected redacted inline comment in diff:\n%s", prune, diff)
+		}
+	}
+}
+
 func TestComputeDiffOpsReconstructsTargetAcrossRandomInputs(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	alphabet := []string{"A", "B", "C", "D", "E", "F"}
@@ -201,5 +239,54 @@ func TestComputeDiffOpsReconstructsTargetAcrossRandomInputs(t *testing.T) {
 		if strings.Join(rebuiltNew, ",") != strings.Join(b, ",") {
 			t.Fatalf("trial %d: new mismatch got %v want %v", trial, rebuiltNew, b)
 		}
+	}
+}
+
+func TestComputeDiffOpsFallsBackCleanlyWhenTraceBudgetExceeded(t *testing.T) {
+	a := []string{"HEAD", "OLD_1", "OLD_2", "OLD_3", "OLD_4", "TAIL"}
+	b := []string{"HEAD", "NEW_1", "NEW_2", "NEW_3", "NEW_4", "TAIL"}
+
+	ops := computeDiffOpsWithBudget(a, b, 10)
+	var rebuiltOld, rebuiltNew []string
+	for _, op := range ops {
+		switch op.kind {
+		case opEqual:
+			rebuiltOld = append(rebuiltOld, op.line)
+			rebuiltNew = append(rebuiltNew, op.line)
+		case opDelete:
+			rebuiltOld = append(rebuiltOld, op.line)
+		case opInsert:
+			rebuiltNew = append(rebuiltNew, op.line)
+		}
+	}
+	if strings.Join(rebuiltOld, ",") != strings.Join(a, ",") {
+		t.Fatalf("fallback old mismatch: got %v want %v", rebuiltOld, a)
+	}
+	if strings.Join(rebuiltNew, ",") != strings.Join(b, ",") {
+		t.Fatalf("fallback new mismatch: got %v want %v", rebuiltNew, b)
+	}
+	// Common prefix and suffix must remain unchanged even under fallback.
+	if ops[0].kind != opEqual || ops[0].line != "HEAD" || ops[len(ops)-1].kind != opEqual || ops[len(ops)-1].line != "TAIL" {
+		t.Fatalf("expected prefix/suffix preserved in fallback, got %+v", ops)
+	}
+}
+
+func TestMaskedDiffDistinguishesHiddenWhitespaceChangeFromBOMOrLineEndings(t *testing.T) {
+	templateDoc := mustParse(t, "A=1\n")
+	targetDoc := mustParse(t, "A=secret   \n")
+
+	res := Sync(templateDoc, targetDoc, Options{})
+	if !res.Changed {
+		t.Fatal("expected Changed=true when trailing whitespace after unquoted value is normalized")
+	}
+	diff := res.MaskedDiff(".env")
+	if strings.Contains(diff, "secret") {
+		t.Fatalf("secret leaked in diff:\n%s", diff)
+	}
+	if strings.Contains(diff, "BOM or line endings") {
+		t.Fatalf("diff falsely claimed BOM/line-ending change:\n%s", diff)
+	}
+	if !strings.Contains(diff, "changes hidden by masking or whitespace normalization") {
+		t.Fatalf("expected accurate masked-change notice in diff:\n%s", diff)
 	}
 }

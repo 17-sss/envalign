@@ -114,10 +114,59 @@ func (d *Document) ActiveEntriesOrdered() []Entry {
 	return ordered
 }
 
+// UnknownLines returns the 1-based line numbers of all unrecognized entries.
+func (d *Document) UnknownLines() []int {
+	if d == nil {
+		return nil
+	}
+	var lines []int
+	for _, entry := range d.Entries {
+		if entry.Kind == KindUnknown {
+			lines = append(lines, entry.Line)
+		}
+	}
+	return lines
+}
+
+// DuplicateKeys returns diagnostics for all duplicate active keys in the document.
+func (d *Document) DuplicateKeys() []Diagnostic {
+	if d == nil {
+		return nil
+	}
+	var dups []Diagnostic
+	for _, diag := range d.Diagnostics {
+		if diag.Code == "duplicate_key" {
+			dups = append(dups, diag)
+		}
+	}
+	return dups
+}
+
+// NormalizeValueForAssignOp returns the serialized rawValue and QuoteStyle that
+// RenderAssignment emits for assignOp, quoting leading '#' unquoted values when
+// assignOp ends with horizontal whitespace.
+func NormalizeValueForAssignOp(assignOp, rawValue string, quote QuoteStyle) (string, QuoteStyle) {
+	if rawValue != "" && quote == QuoteNone && strings.HasPrefix(rawValue, "#") &&
+		(strings.HasSuffix(assignOp, " ") || strings.HasSuffix(assignOp, "\t")) {
+		return quoteDouble(rawValue), QuoteDouble
+	}
+	return rawValue, quote
+}
+
 // RenderAssignment builds a valid serialized assignment line/block from structured parts.
 func RenderAssignment(indent, exportPrefix, key, assignOp, rawValue string, quote QuoteStyle, inlineComment string) string {
 	if assignOp == "" {
 		assignOp = "="
+	}
+	if rawValue == "" {
+		// Trim trailing horizontal spaces after '=' for empty values so repeated
+		// sync runs with inline comments do not accumulate extra spaces.
+		assignOp = strings.TrimRight(assignOp, " \t")
+		if assignOp == "" {
+			assignOp = "="
+		}
+	} else {
+		rawValue, quote = NormalizeValueForAssignOp(assignOp, rawValue, quote)
 	}
 	var b strings.Builder
 	b.WriteString(indent)
@@ -132,5 +181,26 @@ func RenderAssignment(indent, exportPrefix, key, assignOp, rawValue string, quot
 		}
 		b.WriteString(inlineComment)
 	}
+	return b.String()
+}
+
+func quoteDouble(val string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(val); i++ {
+		switch val[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(val[i])
+		}
+	}
+	b.WriteByte('"')
 	return b.String()
 }
