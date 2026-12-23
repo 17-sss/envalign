@@ -2081,4 +2081,21 @@ func TestCLIVersionAndHelp(t *testing.T) {
 	if code != ExitOK || !strings.Contains(out, "Usage:") {
 		t.Fatalf("help failed: code=%d out=%q", code, out)
 	}
+
+	t.Setenv("ENVALIGN_INVOKED_AS", "envalign-cli")
+	code, out, _ = runCLI([]string{"--help"}, "")
+	if code != ExitOK || !strings.Contains(out, "envalign-cli [sync]") || !strings.Contains(out, "envalign-cli check") {
+		t.Fatalf("expected envalign-cli in help usage, got code=%d out=%q", code, out)
+	}
+	code, _, errOut := runCLI([]string{"--unknown-flag"}, "")
+	if code != ExitError || !strings.Contains(errOut, "Run 'envalign-cli help' for usage.") {
+		t.Fatalf("expected envalign-cli help hint on error, got code=%d stderr=%q", code, errOut)
+	}
+
+	// Untrusted values must fall back safely to the default command name.
+	t.Setenv("ENVALIGN_INVOKED_AS", "evil\ncommand")
+	code, out, _ = runCLI([]string{"--help"}, "")
+	if code != ExitOK || strings.Contains(out, "evil") || !strings.Contains(out, "envalign [sync]") {
+		t.Fatalf("expected untrusted ENVALIGN_INVOKED_AS to fall back to envalign, got code=%d out=%q", code, out)
+	}
 }

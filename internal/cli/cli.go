@@ -78,15 +78,17 @@ func Run(args []string, streams IO) int {
 		streams.Stderr = os.Stderr
 	}
 
+	cmdName := cliCommandName()
+
 	opts, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintf(streams.Stderr, "envalign: %v\nRun 'envalign help' for usage.\n", err)
+		fmt.Fprintf(streams.Stderr, "envalign: %v\nRun '%s help' for usage.\n", err, cmdName)
 		return ExitError
 	}
 
 	switch opts.command {
 	case "help":
-		printUsage(streams.Stdout)
+		printUsage(streams.Stdout, cmdName)
 		return ExitOK
 	case "version":
 		fmt.Fprintf(streams.Stdout, "envalign v%s\n", envalign.Version())
@@ -94,7 +96,7 @@ func Run(args []string, streams IO) int {
 	case "check", "sync":
 		return runSyncOrCheck(opts, streams)
 	default:
-		fmt.Fprintf(streams.Stderr, "envalign: unknown command %q\nRun 'envalign help' for usage.\n", opts.command)
+		fmt.Fprintf(streams.Stderr, "envalign: unknown command %q\nRun '%s help' for usage.\n", opts.command, cmdName)
 		return ExitError
 	}
 }
@@ -956,14 +958,32 @@ func isKnownFlagToken(arg string) bool {
 	}
 }
 
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `envalign - sync local .env files from a template without losing values or layout
+func cliCommandName() string {
+	switch os.Getenv("ENVALIGN_INVOKED_AS") {
+	case "envalign", "envalign-cli":
+		return os.Getenv("ENVALIGN_INVOKED_AS")
+	}
+	if len(os.Args) > 0 {
+		base := strings.ToLower(filepath.Base(os.Args[0]))
+		base = strings.TrimSuffix(base, ".exe")
+		if base == "envalign-cli" {
+			return "envalign-cli"
+		}
+	}
+	return "envalign"
+}
+
+func printUsage(w io.Writer, cmd string) {
+	if cmd == "" {
+		cmd = "envalign"
+	}
+	fmt.Fprintf(w, `envalign - sync local .env files from a template without losing values or layout
 
 Usage:
-  envalign [sync] [flags] [<template> <target>]
-  envalign check [flags] [<template> <target>]
-  envalign version
-  envalign help
+  %s [sync] [flags] [<template> <target>]
+  %s check [flags] [<template> <target>]
+  %s version
+  %s help
 
 Flags:
       --config <path>    Multi-target JSON config path (auto-detects .envalign.json in --dir)
@@ -980,5 +1000,5 @@ Flags:
   -i, --interactive      Prompt for values of newly added keys
   -v, --version          Print version and exit
   -h, --help             Show this help message
-`)
+`, cmd, cmd, cmd, cmd)
 }
