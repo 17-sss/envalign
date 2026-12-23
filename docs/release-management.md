@@ -56,10 +56,10 @@ npm 배포는 [publish-npm.yml](../.github/workflows/publish-npm.yml)이 전담�
 * **사전 검증 게이트**:
   1. npm 레지스트리에 같은 버전이 이미 있으면 안전하게 건너뛴다(멱등성).
   2. 체크아웃된 태그의 `VERSION`과 `package.json` 버전이 태그 버전과 일치하는지 확인한다.
-  3. `node scripts/verify-release-assets.mjs --tag vX.Y.Z`로 GitHub Release에 6개 플랫폼 아카이브와 `SHA256SUMS`가 모두 올라가 있는지 검증한다.
+  3. `node scripts/verify-release-assets.mjs --tag vX.Y.Z`로 GitHub Release에 6개 플랫폼 아카이브와 `SHA256SUMS`가 모두 올라가 있는지 확인하고, 비인증 공개 URL로 직접 내려받아 SHA-256 해시 무결성을 검증한다.
   4. `node --test tests/*.test.mjs`와 `node scripts/pack-check.mjs`를 통과한 뒤 `npm publish --access public --provenance`를 실행한다.
 * **최초 1회 부트스트랩 (신규 패키지)**:
-  * npm 패키지명은 `envalign-cli`(전역 설치 시 `envalign` 및 `envalign-cli` 바이너리 제공)를 사용한다.
+  * npm 패키지명은 `envalign-cli`(전역 설치 시 `envalign-cli` 및 단축 별칭 `envalign` 바이너리 제공)를 사용한다.
   * npmjs.com의 Trusted Publisher 설정은 패키지가 레지스트리에 존재해야 등록할 수 있으며, `--provenance`와 공개 바이너리 다운로드는 **Public GitHub 저장소**가 필요하다.
   * 저장소를 Public으로 전환하고 첫 바이너리 릴리스(`vX.Y.Z`)가 완료된 뒤, 로컬에서 1회 `npm login && npm publish --access public`으로 패키지를 등록한다.
   * 이후 npmjs.com `envalign-cli` 패키지 Settings → Trusted Publisher → GitHub Actions에 Owner `17-sss`, Repository `envalign`, Workflow filename `publish-npm.yml`을 연결하면 다음 버전부터 OIDC로 토큰 없이 배포할 수 있다.

@@ -1,6 +1,8 @@
 # Build artifacts
 /envalign
+/envalign-cli
 /bin/envalign
+/bin/envalign-cli
 /dist/
 /vendor/
 /*.tgz

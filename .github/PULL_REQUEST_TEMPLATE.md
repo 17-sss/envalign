@@ -5,7 +5,7 @@
 ### Release Label
 
 - Select exactly one label: `release:major` | `release:minor` | `release:patch` | `release:none`
-- Do not edit `VERSION` manually in this PR.
+- Do not edit `VERSION` or `package.json`'s `version` manually in this PR.
 
 ### Verification
 

@@ -23,6 +23,7 @@ function isolatedEnv(overrides = {}) {
     'ENVALIGN_DOWNLOAD_BASE_URL',
     'ENVALIGN_SKIP_DOWNLOAD',
     'ENVALIGN_FORCE_DOWNLOAD',
+    'ENVALIGN_INVOKED_AS',
   ]) {
     delete env[key];
   }
@@ -334,6 +335,15 @@ test('end-to-end npm wrapper: build archive, verify SHA256, postinstall, lazy ca
   }));
   assert.equal(versionRun.status, 0, versionRun.stderr);
   assert.equal(versionRun.stdout.trim(), `envalign v${pkg.version}`);
+
+  const helpRun = await runNodeAsync([join(repositoryRoot, 'bin/envalign.js'), '--help'], isolatedEnv({
+    ENVALIGN_DOWNLOAD_BASE_URL: 'http://127.0.0.1:1',
+    ENVALIGN_VENDOR_DIR: vendorDir,
+    ENVALIGN_CACHE_DIR: cacheDir,
+  }));
+  assert.equal(helpRun.status, 0, helpRun.stderr);
+  assert.match(helpRun.stdout, /envalign-cli \[sync\]/u);
+  assert.match(helpRun.stdout, /envalign-cli check/u);
 
   const envFixtureDir = join(root, 'fixture');
   mkdirSync(envFixtureDir);
